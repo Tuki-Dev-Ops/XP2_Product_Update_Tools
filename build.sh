@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# dist/start_update 단일 실행파일(자기압축해제) 생성 + 앱 메뉴/바탕화면 아이콘 등록
+# Linux 전용 '.run' (Windows .exe 아님 — 사용자 확인 2026-12-16). 다른 PC 에는 이 파일 하나만 복사해 실행
+set -eu
+cd "$(dirname "$(readlink -f "$0")")"
+chmod +x xp2console tools/* setup/*.sh lib/*.sh
+for f in xp2console tools/*.sh setup/*.sh lib/*.sh; do bash -n "$f"; done
+bash tests/selftest.sh && python3 tests/test_progress.py
+python3 -m py_compile tools/vcheck gui/xp2gui.py gui/progress.py && rm -rf tools/__pycache__ gui/__pycache__
+mkdir -p dist
+OUT=dist/start_update
+ID=$(tar c xp2console lib tools setup gui assets | sha1sum | cut -c1-12)
+{
+sed "s/@ID@/$ID/" setup/run-stub.sh   # 실행부(설치 · 의존성 확인 · 실행) — 끝줄 __PAYLOAD__ 뒤가 압축본
+tar cz xp2console lib tools setup gui assets
+} > "$OUT"
+chmod +x "$OUT"
+
+"$OUT" --install >/dev/null   # 다른 PC 와 같은 설치 경로: ~/.local/share/xp2console + 앱 메뉴 · 바탕화면
+echo "✔ $PWD/$OUT  ($(du -h "$OUT" | cut -f1))"
+echo "✔ 앱 메뉴/바탕화면: XP2 Console"

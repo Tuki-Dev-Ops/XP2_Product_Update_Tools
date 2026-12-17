@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+# vcheck — 차량 SW 버전 체크 · 48V 배터리(LBM) 점검 (자동 생성 파일 — 직접 고치지 마세요)
+
+import binascii
+import csv
+import glob
+import json
+import os
+import re
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+RESET = '\x1b[0m'
+WHITE = '\x1b[1;37m'
+CYAN = '\x1b[1;36m'
+GREEN = '\x1b[1;32m'
+YELLOW = '\x1b[1;33m'
+RED = '\x1b[1;31m'
+GRAY = '\x1b[90m'
+VER = 3
+PORT = 13400
+SRC = int(os.environ.get('VT2_SRC', '0x0E80'), 16)
+GATEWAY = os.environ.get('VT2_GATEWAY', '').strip() or None
+_wa = os.environ.get('VT2_WAIT_ANNOUNCE', '').strip()
+WAIT_ANNOUNCE = 20.0 if _wa in ('1', 'y', 'yes', 'on') else float(_wa) if _wa.replace('.', '', 1).isdigit() else 0.0
+ACT_CODE = {0: 'Unknown source address', 1: 'No free socket', 2: 'Different source address', 3: 'Source address already active', 4: 'Missing authentication', 5: 'Rejected confirmation', 6: 'Unsupported activation type', 16: 'Routing successfully activated', 17: 'Routing will be activated (confirmation required)'}
+class DoIPError(Exception):
+    pass
+def hdr(ptype, payload=b''):
+    return bytes([VER, 255 ^ VER]) + struct.pack('>HI', ptype, len(payload)) + payload
+_LINK = {}
+def _link_down(ip):
+    now = time.time()
+    hit = _LINK.get(ip)
+    if hit and now - hit[0] < 5:
+        return hit[1]
+    dev = None
+    try:
+        out = subprocess.run(['ip', 'route', 'get', ip], capture_output=True, text=True, timeout=2).stdout.split()
+        name = out[out.index('dev') + 1]
+        with open('/sys/class/net/%s/operstate' % name) as f:
+            if f.read().strip() in ('down', 'lowerlayerdown'):
+                dev = name
+    except Exception:
+        pass
+    _LINK[ip] = (now, dev)
+    return dev
+class LinkDown(OSError):
+
+    def __str__(self):
+        return self.strerror
+class DoIP:
+
+    def __init__(self, ip, target, timeout=4.0):
+        self.ip = ip
+        self.target = target
+        dev = _link_down(ip)
+        if dev:
+            raise LinkDown(101, '차량 랜 끊김 (%s 링크 DOWN) — 케이블·전원 확인' % dev)
+        self.sock = socket.create_connection((ip, PORT), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self._buf = b''
+
+    def activate(self, src=SRC):
+        self.sock.sendall(hdr(5, struct.pack('>HB', src, 0) + b'\x00' * 8))
+        resp = self._recv()
+        if resp is None or struct.unpack('>H', resp[2:4])[0] != 6:
+            raise DoIPError('RoutingActivation 응답 없음/형식오류')
+        return resp[12] if len(resp) > 12 else 255
+
+    def _recv(self):
+        while True:
+            if len(self._buf) >= 8:
+                plen = struct.unpack('>I', self._buf[4:8])[0]
+                if len(self._buf) >= 8 + plen:
+                    frame, self._buf = (self._buf[:8 + plen], self._buf[8 + plen:])
+                    return frame
+            try:
+                chunk = self.sock.recv(8192)
+            except (socket.timeout, ConnectionError, OSError):
+                return None
+            if not chunk:
+                return None
+            self._buf += chunk
+
+    def uds(self, payload, target=None, src=SRC, retries=12, nack_retries=3):
+        tgt = self.target if target is None else target
+        for attempt in range(nack_retries + 1):
+            try:
+                self.sock.sendall(hdr(32769, struct.pack('>HH', src, tgt) + payload))
+            except (ConnectionError, OSError):
+                return None
+            nack_code = None
+            for _ in range(retries):
+                resp = self._recv()
+                if resp is None or len(resp) < 8:
+                    return None
+                ptype = struct.unpack('>H', resp[2:4])[0]
+                if ptype in (32769, 32770, 32771) and len(resp) >= 10 and (struct.unpack('>H', resp[8:10])[0] != tgt):
+                    continue
+                if ptype in (32770, 6):
+                    continue
+                if ptype == 32771:
+                    nack_code = resp[12] if len(resp) > 12 else 255
+                    break
+                if ptype == 32769:
+                    body = resp[12:]
+                    if len(body) >= 3 and body[0] == 127 and (body[2] == 120):
+                        continue
+                    if payload and body and (not (body[0] == payload[0] + 64 or (body[0] == 127 and len(body) > 1 and (body[1] == payload[0])))):
+                        continue
+                    return body
+            else:
+                return None
+            if attempt < nack_retries:
+                time.sleep(0.3 * (attempt + 1))
+                continue
+            return ('DOIP_NACK', nack_code)
+        return None
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+def _wait_announce(eip, budget):
+    if budget <= 0:
+        return
+    deadline = time.time() + budget
+    while time.time() < deadline:
+        for _src, data in _udp_doip(eip, 1, timeout=1.0, drain=0.2):
+            if len(data) >= 4 and int.from_bytes(data[2:4], 'big') == 4:
+                return
+        time.sleep(0.5)
+    print('  %sannounce 대기 %.0fs 초과 — 그대로 진행%s' % (GRAY, budget, RESET))
+def open_ecu(db, name):
+    ip, la = db.addressing(name)
+    if la is None:
+        raise DoIPError('DB 에 logical_address 없음')
+    connect_ip = GATEWAY or ip
+    if not connect_ip:
+        raise DoIPError('DB 에 ip 없음 (VT2_GATEWAY 지정)')
+    _wait_announce(connect_ip, WAIT_ANNOUNCE)
+    d = DoIP(connect_ip, la)
+    code = d.activate()
+    if code != 16:
+        d.close()
+        raise DoIPError('RoutingActivation 거부 0x%02X (%s)' % (code, ACT_CODE.get(code, '?')))
+    return (d, connect_ip)
+def kpad(text, width):
+    import unicodedata
+    w = sum((2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in str(text)))
+    return str(text) + ' ' * max(0, width - w)
+def _kn_connect(db, ecu):
+    ip, la = db.addressing(ecu)
+    if la is None:
+        raise DoIPError('logical_address 없음')
+    tries = []
+    if GATEWAY:
+        tries.append(GATEWAY)
+    if ip and ip not in tries:
+        tries.append(ip)
+    try:
+        vcip = db.addressing('VC')[0]
+        if vcip and vcip not in tries:
+            tries.append(vcip)
+    except Exception:
+        pass
+    last = None
+    for cip in tries:
+        try:
+            d = DoIP(cip, la)
+            if d.activate() == 16:
+                return (d, cip)
+            d.close()
+        except (DoIPError, OSError) as e:
+            last = e
+    raise DoIPError('연결 실패 (%s)' % (last or '게이트웨이 없음'))
+def _kn_classify(s):
+    t = (s or '').replace('\x00', '').strip()
+    if t == '':
+        return ('EMPTY', t)
+    if t.upper() == 'NULL':
+        return ('NULL', t)
+    if all((32 <= ord(c) <= 126 for c in t)) and len(t) >= 3:
+        return ('OK', t)
+    return ('ODD', t)
+def _kn_states(db):
+    targets = ['GCS_LEFT', 'GCS_RIGHT', 'GCS_REAR']
+    rows = []
+    for ecu in targets:
+        try:
+            d, cip = _kn_connect(db, ecu)
+        except DoIPError as e:
+            rows.append((ecu, 'ERR', str(e)))
+            continue
+        try:
+            val = None
+            for did in (61936, 61873):
+                r = d.uds(bytes([34, did >> 8, did & 255]))
+                if not isinstance(r, (type(None), tuple)) and len(r) >= 3 and (r[0] == 98):
+                    val = bytes(r[3:]).decode('latin-1')
+                    break
+            if val is None:
+                rows.append((ecu, 'ERR', 'F1F0/F1B1 무응답'))
+            else:
+                st, t = _kn_classify(val)
+                rows.append((ecu, st, t))
+        finally:
+            d.close()
+    return rows
+def _unreachable(e):
+    return isinstance(e, (socket.timeout, TimeoutError)) or getattr(e, 'errno', None) in (101, 113)
+VIN_DID = 61840
+def _read_did_try_session(db, ecu, did):
+    d, ip = open_ecu(db, ecu)
+    try:
+        r = d.uds(bytes([34, did >> 8, did & 255]))
+        if not isinstance(r, (type(None), tuple)) and r and (r[0] == 98):
+            return (r, ip, '')
+        s = d.uds(bytes([16, 3]))
+        if not isinstance(s, (type(None), tuple)) and s and (s[0] == 80):
+            r2 = d.uds(bytes([34, did >> 8, did & 255]))
+            if not isinstance(r2, (type(None), tuple)) and r2 and (r2[0] == 98):
+                return (r2, ip, ' (확장세션)')
+            return (r2 or r, ip, ' (확장세션서도 거부)')
+        return (r, ip, '')
+    finally:
+        d.close()
+def _udp_doip(ip, ptype, payload=b'', timeout=1.5, drain=0.35):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    out = []
+    try:
+        try:
+            s.sendto(hdr(ptype, payload), (ip, PORT))
+        except OSError:
+            return out
+        s.settimeout(timeout)
+        while True:
+            try:
+                data, addr = s.recvfrom(2048)
+            except socket.timeout:
+                break
+            out.append((addr[0], data))
+            s.settimeout(drain)
+    finally:
+        s.close()
+    return out
+VER_DIDS = (61936, 61873)
+GW_SRC = 3713
+OWN_ECUS = [('IVI_EMAC1', 20692, '10.0.14.0'), ('FR_RDR', 2000, '10.0.10.1')]
+OWN_GW_FALLBACK = {'FR_RDR': 'VC'}
+T1S_IP = {1974: '10.0.4.7', 1958: '10.0.4.11', 1959: '10.0.4.15', 20507: '10.0.4.18', 20696: '10.0.9.15', 20711: '10.0.9.12', 20702: '10.0.3.2', 20715: '10.0.3.5', 1829: '10.0.3.11', 20710: '10.0.3.14', 20697: '10.0.3.17', 20712: '10.0.2.3', 20698: '10.0.2.7', 20699: '10.0.7.15', 1843: '10.0.7.3', 2021: '10.0.7.7', 2020: '10.0.7.11'}
+SUB_ECUS = [('IEB', 2023, 'VC'), ('IEB_BSAMPLE', 2001, 'VC'), ('ACU', 2002, 'VC'), ('ODS', 1987, 'VC'), ('MDPS', 2004, 'VC'), ('R_MCU', 2019, 'VC'), ('SCU', 2022, 'VC'), ('ETCS', 1830, 'CWC'), ('SBW_SHIFTER', 1974, 'GCS_LEFT'), ('MFSW', 1958, 'GCS_LEFT'), ('SWRC_LH', 1959, 'GCS_LEFT'), ('SWRC_RH', 20507, 'GCS_LEFT'), ('PDIO_FL', 20696, 'GCS_LEFT'), ('PSUIO_DRV', 20711, 'GCS_LEFT'), ('RODS_FL', 20642, 'GCS_LEFT'), ('ILCU_LH', 1888, 'GCS_LEFT'), ('LBM', 1428, 'GCS_LEFT'), ('ROA_MST', 1504, 'GCS_LEFT'), ('HV_PTC_HEATER', 20702, 'GCS_RIGHT'), ('TMD', 20715, 'GCS_RIGHT'), ('WPC', 1829, 'GCS_RIGHT'), ('PSUIO_AST', 20710, 'GCS_RIGHT'), ('PDIO_FR', 20697, 'GCS_RIGHT'), ('RODS_FR', 20643, 'GCS_RIGHT'), ('ILCU_RH', 1523, 'GCS_RIGHT'), ('VCMS', 2017, 'GCS_RIGHT'), ('PSUIO_REAR', 20712, 'GCS_REAR'), ('PDIO_RL', 20698, 'GCS_REAR'), ('PDIO_RR', 20699, 'GCS_REAR'), ('CCM', 1843, 'GCS_REAR'), ('ICCU', 2021, 'GCS_REAR'), ('BMS', 2020, 'GCS_REAR'), ('RODS_RL', 20644, 'GCS_REAR'), ('RODS_RR', 20645, 'GCS_REAR')]
+if not os.environ.get('VT2_DEV') and os.environ.get('VT2_ZONE_PREFIX') == 'CQS':
+    _NEVER = {'IVI_EMAC1', 'PSUIO_DRV', 'PSUIO_AST', 'HV_PTC_HEATER', 'ROA_MST', 'VCMS', 'IEB_BSAMPLE'}
+    OWN_ECUS = [e for e in OWN_ECUS if e[0] not in _NEVER]
+    SUB_ECUS = [e for e in SUB_ECUS if e[0] not in _NEVER]
+CWC_IP = '10.0.0.61'
+GCS_DM = {'GCS_LEFT': '10.42.31.4', 'GCS_RIGHT': '10.42.38.4', 'GCS_REAR': '10.42.72.4'}
+DEV_BOARD = {'CWC': 0, 'GCS': 1}
+def devinfo_req(board, chip=0):
+    return bytes([1, 0, 0, 0, 96, 0]) + struct.pack('>HBBHI', 1, board, chip, 1, 0)
+def devinfo_parse(raw):
+    if len(raw) < 18 or raw[4] & 64:
+        return None
+    body, pos, out = (raw[16:], 2, [])
+    while pos + 2 <= len(body) and len(out) < 3:
+        n = struct.unpack('>H', body[pos:pos + 2])[0]
+        pos += 2
+        out.append(body[pos:pos + n].decode('ascii', 'replace'))
+        pos += n
+    return tuple(out + [''] * (3 - len(out)))
+def _cwc_ssh(cmd, timeout=20):
+    pw = os.environ.get('VT_PASS', '')
+    return subprocess.run(['sshpass', '-p', pw, 'ssh', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-o', 'HostKeyAlgorithms=+ssh-rsa', 'root@' + CWC_IP, cmd], capture_output=True, timeout=timeout)
+def ver_cwc_mcu():
+    for n in range(3):
+        v, src = _ver_cwc_mcu_once()
+        if v or src in ('CWC SSH 접속 안 됨', 'CWC SSH 실패') or ver_na(src):
+            return (v, src)
+        time.sleep(1)
+    return (v, src)
+def _ver_cwc_mcu_once():
+    if not os.environ.get('VT_PASS'):
+        return (None, '비밀번호 미설정 — vcheck pass')
+    try:
+        r = _cwc_ssh('spi_tester xfer 0xFFFF ' + devinfo_req(DEV_BOARD['CWC']).hex())
+    except Exception:
+        return (None, 'CWC SSH 실패')
+    words = r.stdout.decode('utf-8', 'replace').split()
+    if r.returncode != 0 or not words:
+        if r.returncode == 255:
+            return (None, 'CWC SSH 접속 안 됨')
+        if b'invalid pattern' in r.stdout + r.stderr:
+            return (None, 'CWC-MCU SPI 무응답 — IG OFF→ON')
+        return (None, 'CWC 응답 없음')
+    try:
+        info = devinfo_parse(bytes.fromhex(words[-1]))
+    except ValueError:
+        return (None, 'CWC-MCU 응답 해석 불가')
+    return (info[0], 'SPI') if info and info[0].strip() else (None, '빈 응답')
+GCS_KN_CLIENT = "\nimport socket, struct, sys\ndef q(ip, chip):\n    s = socket.create_connection((ip, 42705), timeout=3)\n    s.sendall(bytes.fromhex(sys.argv[2 + chip])); b = b''\n    while len(b) < 16 or len(b) < 16 + struct.unpack('>I', b[12:16])[0]:\n        c = s.recv(4096)\n        if not c: break\n        b += c\n    s.close(); return b.hex()\nimport time\ntries = int(sys.argv[1])   # 강제 조회(dm-agent 정지) 때만 2 — 평소엔 어차피 점유라 빨리 끝낸다\nfor ip in sys.argv[4:]:\n    for chip in (0, 1):\n        for n in range(tries):\n            try: print(ip, chip, q(ip, chip)); break\n            except Exception:\n                if n == tries - 1: print(ip, chip, 'ERR')\n                else: time.sleep(1)\n"
+def ver_gcs_kn(force=False):
+    args = ' '.join(['2' if force else '1', devinfo_req(DEV_BOARD['GCS'], 0).hex(), devinfo_req(DEV_BOARD['GCS'], 1).hex()] + list(GCS_DM.values()))
+    run = 'python3 -c %s %s' % (shlex.quote(GCS_KN_CLIENT), args)
+    if force:
+        run = 'systemctl stop dm-agent; sleep 1; %s; systemctl restart dm-agent' % run
+    out = {}
+    try:
+        r = _cwc_ssh(run, timeout=60)
+    except Exception:
+        return out
+    ip2name = {v: k for k, v in GCS_DM.items()}
+    for ln in r.stdout.decode('utf-8', 'replace').splitlines():
+        p = ln.split()
+        if len(p) == 3 and p[0] in ip2name:
+            info = devinfo_parse(bytes.fromhex(p[2])) if p[2] != 'ERR' else None
+            out[ip2name[p[0]], 'N' if p[1] == '0' else 'K'] = info[0] if info else None
+    return out
+def ver_text(b):
+    v = bytes(b).decode('latin-1').strip('\x00ÿ \t\r\n')
+    return v if v and all((32 <= ord(c) < 127 for c in v)) else ''
+def _ver_doip(ip, la):
+    try:
+        d = DoIP(ip, la, timeout=3.0)
+    except ConnectionRefusedError:
+        return (None, '진단 포트(13400) 거부')
+    except Exception:
+        return (None, '접속 실패')
+    try:
+        if d.activate() != 16:
+            return (None, 'RoutingActivation 거부')
+        for did in VER_DIDS:
+            r = d.uds(bytes([34, did >> 8, did & 255]), retries=3)
+            if r and (not isinstance(r, tuple)) and (r[0] == 98) and (len(r) > 3):
+                v = ver_text(r[3:])
+                if v and v.upper() != 'NULL':
+                    return (v, '%04X' % did)
+        return (None, '버전 DID 무응답')
+    except Exception:
+        return (None, '무응답')
+    finally:
+        d.close()
+def gw_open(gip, la):
+    code = None
+    for wait in (0, 0.5, 1.0, 1.5):
+        time.sleep(wait)
+        try:
+            d = DoIP(gip, la, timeout=2.5)
+            code = d.activate(GW_SRC)
+        except Exception as e:
+            if _unreachable(e):
+                return (None, '게이트웨이 접속 불가')
+            continue
+        if code == 16:
+            return (d, None)
+        d.close()
+    return (None, 'RoutingActivation 거부 0x%02X' % code if code is not None else '게이트웨이 접속 실패')
+def gw_uds(gip, la, payload):
+    whys = []
+    for ip, src in ((gip, GW_SRC), (T1S_IP.get(la), SRC)):
+        if not ip:
+            continue
+        if whys and (not whys[-1].startswith('게이트웨이')):
+            whys[-1] = '게이트웨이 ' + whys[-1]
+        if src == GW_SRC:
+            d, why = gw_open(ip, la)
+        else:
+            try:
+                d, why = (DoIP(ip, la, timeout=2.5), None)
+                if d.activate() != 16:
+                    d.close()
+                    d, why = (None, 'T1S RoutingActivation 거부')
+            except Exception:
+                d, why = (None, 'T1S 직결 경로 없음')
+        if d is None:
+            whys.append(why)
+            continue
+        try:
+            r = d.uds(payload, src=src, retries=6)
+        except Exception:
+            r = None
+        finally:
+            d.close()
+        if r and (not isinstance(r, tuple)):
+            return (r, 'T1S 직결' if src == SRC else '')
+        if isinstance(r, tuple) and src == GW_SRC:
+            whys.append({3: '라우팅 미등록 (NACK 0x03)', 6: 'CAN/T1S 전송 실패 (NACK 0x06)'}.get(r[1], 'NACK 0x%02X' % (r[1] or 0)))
+        else:
+            whys.append('무응답')
+    return (None, ' / '.join(whys) or '주소 없음')
+def _ver_via_gateway(gip, las, retry=True):
+    out = {}
+    for la in las:
+        out[la] = (None, '버전 DID 무응답')
+        for did in VER_DIDS:
+            r, how = gw_uds(gip, la, bytes([34, did >> 8, did & 255]))
+            if r is None:
+                out[la] = (None, how)
+                if 'NACK' not in how:
+                    continue
+                break
+            if r[0] == 98 and len(r) > 3 and (r[1:3] == bytes([did >> 8, did & 255])):
+                v = ver_text(r[3:])
+                if v and v.upper() != 'NULL':
+                    out[la] = (v, '%04X' % did + (' (%s)' % how if how else ''))
+                    break
+    miss = [la for la in las if out[la][0] is None]
+    if retry and miss:
+        out.update(_ver_via_gateway(gip, miss, retry=False))
+        for _ in range(4):
+            nack = [la for la in las if out[la][0] is None and ('0x06' in out[la][1] or '무응답' in out[la][1])]
+            if not nack:
+                break
+            time.sleep(1)
+            for la in nack:
+                r = _gw_only(gip, la, bytes([34, 241, 177]))
+                if r and r[0] == 98 and (len(r) > 3):
+                    v = ver_text(r[3:])
+                    if v and v.upper() != 'NULL':
+                        out[la] = (v, 'F1B1')
+    return out
+def _gw_only(gip, la, payload):
+    d, _ = gw_open(gip, la)
+    if d is None:
+        return None
+    try:
+        r = d.uds(payload, src=GW_SRC, retries=2)
+    except Exception:
+        r = None
+    finally:
+        d.close()
+    return r if r and (not isinstance(r, tuple)) else None
+def cmd_versions(db, args):
+    from concurrent.futures import ThreadPoolExecutor
+    want_all, as_json, kn_force = ('--all' in args, '--json' in args, '--kn-force' in args)
+    jobs = []
+    for name in ('AD_Main', 'AD_Sub', 'VC', 'IVI', 'CWC', 'GCS_LEFT', 'GCS_RIGHT', 'GCS_REAR'):
+        n = db.resolve(name)
+        if n:
+            ip, la = db.addressing(n)
+            jobs.append(('AP', n, lambda ip=ip, la=la: _ver_doip(GATEWAY or ip, la)))
+    jobs.append(('MCU', 'CWC_MCU', ver_cwc_mcu))
+    gws = {}
+    if want_all:
+        for name, la, ip in OWN_ECUS:
+            jobs.append(('기타 자체 IP', name, lambda ip=ip, la=la: _ver_doip(ip, la)))
+        for name, la, gw in SUB_ECUS:
+            gws.setdefault(gw, []).append((name, la))
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        cqs = os.environ.get('VT2_ZONE_PREFIX') == 'CQS'
+        kn_fut = ex.submit(lambda: {} if '--no-kn' in args else ver_gcs_kn(kn_force))
+        res = list(ex.map(lambda j: j[2](), jobs))
+        ap_dead = {n for (g, n, _), (v, src) in zip(jobs, res) if g == 'AP' and src == '접속 실패'}
+        gw_fut = {gw: ex.submit(_ver_via_gateway, GATEWAY or db.addressing(db.resolve(gw))[0], [la for _, la in subs]) for gw, subs in gws.items() if db.resolve(gw) not in ap_dead}
+        kn = kn_fut.result()
+    if kn and (not any(kn.values())) and (not kn_force) and ('--no-kn' not in args) and (not cqs):
+        kn = ver_gcs_kn(True) or kn
+        os.environ['_VT_KN_RETRY'] = '1'
+    rows = [(g, n, v, src) for (g, n, _), (v, src) in zip(jobs, res)]
+    la_map = {n: db.addressing(n)[1] for g, n, _ in jobs if g == 'AP'}
+    la_map.update({nm: la for nm, la, _ in OWN_ECUS + SUB_ECUS})
+    for gw, subs in gws.items():
+        if gw not in gw_fut:
+            rows += [('하위 · ' + zone_label(gw), n, None, '%s 접속 불가' % zone_label(gw)) for n, _ in subs]
+            continue
+        got = gw_fut[gw].result()
+        rows += [('하위 · ' + zone_label(gw), n) + got[la] for n, la in subs]
+    for i, (g, n, v, src) in enumerate(rows):
+        gw = OWN_GW_FALLBACK.get(n)
+        if g == '기타 자체 IP' and (not v) and gw and db.resolve(gw) and (db.resolve(gw) not in ap_dead):
+            la = dict(((nm, a) for nm, a, _ in OWN_ECUS))[n]
+            v2, why = _ver_via_gateway(GATEWAY or db.addressing(db.resolve(gw))[0], [la], retry=False)[la]
+            rows[i] = (g, n, v2, why if v2 else '자체 IP %s · %s 경유 %s' % (src, zone_label(gw), why))
+    own_ip = {nm: ip for nm, _, ip in OWN_ECUS}
+    for i, (g, n, v, src) in enumerate(rows):
+        if g == '기타 자체 IP' and (not v) and _lan_alive(own_ip[n]):
+            rows[i] = (g, n, None, '미지원 (연결은 됨 · 버전 진단 안 받음)')
+    ieb = {n: v for g, n, v, _ in rows if n in ('IEB', 'IEB_BSAMPLE')}
+    rows = [r for r in rows if not (r[1] == 'IEB_BSAMPLE' and ieb.get('IEB')) and (not (r[1] == 'IEB' and (not ieb.get('IEB')) and ieb.get('IEB_BSAMPLE')))]
+    at = max((i for i, r in enumerate(rows) if r[0] == 'MCU')) + 1
+    if cqs and any(kn.values()):
+        cqs = False
+    if cqs:
+        os.environ['_VT_KN_CQS'] = '1'
+        at = max((i for i, r in enumerate(rows) if r[0] == 'MCU')) + 1
+        for ecu, st, val in _kn_states(db):
+            v = val if st == 'OK' else None
+            why = {'NULL': 'F1F0 = NULL', 'EMPTY': '빈 값', 'ODD': '비정상 값 ' + val}.get(st, val)
+            rows.insert(at, ('MCU', '%s K/N' % zone_label(ecu), v, 'K/N 동기화 OK' if v else why))
+            at += 1
+    for gcs in [] if cqs else GCS_DM:
+        for chip in ('N', 'K'):
+            v = kn.get((gcs, chip))
+            at += 1
+            rows.insert(at - 1, ('MCU', '%s %s' % (zone_label(gcs), chip), v, '장치정보' if v else '건너뜀 (--no-kn)' if '--no-kn' in args else '%s 무응답 (dm-agent 재조회도 실패)' % zone_label('GCS_LEFT').split()[0] if kn else 'CWC 경유 실패'))
+    if as_json:
+        print(json.dumps([{'group': g, 'ecu': n, 'version': v, 'source': s} for g, n, v, s in rows], ensure_ascii=False, indent=1))
+        return
+    vals = [v for _, _, v, _ in rows if v]
+    core = [v for g, _, v, _ in rows if v and g in ('AP', 'MCU')]
+    major = max(set(core), key=core.count) if core else None
+    same = lambda v: v == major or (major and (v.startswith(major + '-') or v.endswith(' ' + major) or v.startswith('동기화 OK')))
+    if want_all:
+        rows = _ver_last_fill(db, rows)
+    _ver_report(rows, la_map, major, same)
+    if '--csv' in args and args.index('--csv') + 1 < len(args):
+        path = args[args.index('--csv') + 1]
+        with open(path, 'w', newline='', encoding='utf-8-sig') as fh:
+            w = csv.writer(fh)
+            w.writerow(['차량', '구분', '제어기', '주소', 'SW 버전', '읽은 곳', '조회 시각'])
+            when = time.strftime('%Y-%m-%d %H:%M:%S')
+            for g, n, v, src in rows:
+                la = la_map.get(n)
+                w.writerow([ui_veh(), g, zone_label(n), '0x%04X' % la if la else '', v or '', src, when])
+        print('\n  %s✔ 결과 저장 완료%s  %s%s%s  %s(%d 행)%s' % (GREEN, RESET, WHITE, os.path.basename(path), RESET, GRAY, len(rows), RESET))
+        print("    %s위치  %s%s  %s— 파일 관리자에서 '다운로드' 폴더%s" % (GRAY, os.path.dirname(os.path.abspath(path)), RESET, GRAY, RESET))
+def _lan_alive(ip):
+    try:
+        out = subprocess.run(['ip', 'neigh', 'show', ip], capture_output=True, text=True, timeout=2).stdout
+    except Exception:
+        return False
+    return 'lladdr' in out and 'FAILED' not in out
+def _ver_last_fill(db, rows):
+    try:
+        r, _, _ = _read_did_try_session(db, db.resolve('VC'), VIN_DID)
+        vin = ver_text(r[3:]) or '' if r and (not isinstance(r, tuple)) and (r[0] == 98) else ''
+    except Exception:
+        vin = ''
+    key = vin if len(vin) == 17 and vin.strip('0') else ''
+    if not key:
+        try:
+            with open(os.environ.get('VT2_CARKEY_FILE') or os.devnull) as fh:
+                ser = fh.read().strip()
+            key = 'AD-' + ser if ser else ''
+        except OSError:
+            pass
+    if not key:
+        return rows
+    path = os.path.expanduser('~/.cache/vcheck/ver_last.json')
+    try:
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+    except Exception:
+        data = {}
+    car, now, out = (data.setdefault(key, {}), time.strftime('%m-%d %H:%M'), [])
+    for g, n, v, src in rows:
+        if v:
+            car[n] = [v, now]
+        elif not ver_na(src) and n in car:
+            src = '%s · 마지막 %s (%s)' % (src, car[n][0], car[n][1])
+        out.append((g, n, v, src))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except OSError:
+        pass
+    return out
+def ver_na(src):
+    return src.startswith(('미지원', '비밀번호 미설정')) or '0x03' in src
+def _ver_report(rows, la_map, major, same):
+    cut = lambda t, n: t if ui_dw(t) <= n else ui_wrap(t.replace(' ', '\xa0'), n - 1)[0] + '…'
+    how_w = max(14, min(40, UI_W - 61))
+    na = lambda r: not r[2] and ver_na(r[3])
+    rows_all, rows = (rows, [r for r in rows if not na(r)])
+    ok = sum((1 for r in rows if r[2]))
+    diff = [zone_label(n) for g, n, v, _ in rows if v and g in ('AP', 'MCU') and (not same(v))]
+    ui_box('SW 버전 조회', '차량 %s%s%s   기준 릴리스 %s%s%s' % (WHITE, ui_veh(), RESET, UI_GREEN, major or '-', RESET), '%s응답 %d / %d%s' % (UI_CYAN, ok, len(rows), RESET))
+    if not ok:
+        _ver_findings(rows_all)
+        return
+
+    def why(src):
+        for a, b in (('자체 IP 접속 실패 · ', ''), (' / T1S 직결 경로 없음', ''), ('게이트웨이 ', ''), ('라우팅 미등록 (NACK 0x03)', '미등록(0x03)'), ('CAN/T1S 전송 실패 (NACK 0x06)', '전송실패(0x06)'), ('진단 포트(13400) 거부', '13400 거부')):
+            src = src.replace(a, b)
+        return re.sub('^\\S+ 경유 (?=전송실패|미등록)', '', src)
+
+    def cell(g, n, v, src, cw, show_ver=True):
+        if not v and ver_na(src):
+            ico, col, txt = (GRAY + '○', GRAY, why(src))
+        elif not v:
+            ico, col, txt = (RED + '✖', RED, why(src))
+        elif g in ('AP', 'MCU') and (not same(v)):
+            ico, col, txt = (YELLOW + '▲', YELLOW, v)
+        else:
+            ico, col, txt = (UI_GREEN + '✔', UI_GREEN if g in ('AP', 'MCU') else '', v)
+        name = zone_label(n)
+        if not show_ver and v and (not (g in ('AP', 'MCU') and (not same(v)))):
+            return '%s%s %s%s%s' % (ico, RESET, WHITE, name, RESET)
+        return '%s%s %s%s%s %s%s%s' % (ico, RESET, WHITE, kpad(name, 13), RESET, col, cut(txt, cw - 17), RESET)
+
+    def grid(cells, cols):
+        cw = UI_W // cols
+        for i in range(0, len(cells), cols):
+            line = ''
+            for c in cells[i:i + cols]:
+                line += c + ' ' * max(1, cw - ui_dw(c))
+            print('  ' + line.rstrip())
+
+    def badge(rs):
+        rs_c = [r for r in rs if not na(r)]
+        n_ok, n_na = (sum((1 for r in rs_c if r[2])), len(rs) - len(rs_c))
+        b = '%s✔ %d/%d%s' % (UI_GREEN, n_ok, len(rs_c), RESET) if n_ok == len(rs_c) else '%s✖ %d/%d%s' % (RED if n_ok == 0 else YELLOW, n_ok, len(rs_c), RESET)
+        return b + ('  %s○ 이 차량에 없음 %d%s' % (GRAY, n_na, RESET) if n_na else '')
+    core = [r for r in rows_all if r[0] in ('AP', 'MCU')]
+    print()
+    fits = lambda r: ui_dw(r[2] or why(r[3])) <= UI_W // 2 - 17
+    grid([cell(*r, UI_W // 2) for r in rows_all if fits(r)], 2)
+    for r in rows_all:
+        if not fits(r):
+            print('  ' + cell(*r, UI_W))
+    bad = len(rows) - ok
+    pct = ok * 100 // max(1, len(rows))
+    bw = max(10, min(30, UI_W - 58))
+    bar = pct * bw // 100
+    ui_rule()
+    print('  %s✔ 응답 %d%s    %s▲ 릴리스 다름 %d%s    %s✖ 무응답 %d%s      %s%s%s%s %s%d%%%s' % (UI_GREEN, ok, RESET, YELLOW, len(diff), RESET, RED if bad else GRAY, bad, RESET, UI_GREEN if pct == 100 else YELLOW, '█' * bar, GRAY + '░' * (bw - bar), RESET, WHITE, pct, RESET))
+    if diff:
+        for i, part in enumerate(ui_wrap('▲ 릴리스와 다름: ' + ', '.join(diff), UI_W)):
+            print('  %s%s%s%s' % (YELLOW, '  ' if i else '', part, RESET))
+    elif major and (not (core and all((v and same(v) for _, _, v, _ in core)))):
+        print('  %s자체 제어기 전부 %s 로 일치%s' % (GRAY, major, RESET))
+    if os.environ.get('_VT_KN_CQS'):
+        for part in ui_wrap('CQS K/N 은 장치정보가 안 읽혀 동기화 여부로 표시', UI_W):
+            print('  %s%s%s' % (GRAY, part, RESET))
+    _ver_findings(rows)
+VER_FINDINGS = [('SPI 무응답', 'CWC AP↔MCU SPI 응답 없음'), ('0x06', '게이트웨이 응답 0x06 (하위 제어기로 전달 실패)'), ('0x03', '게이트웨이 응답 0x03 (등록 안 된 주소)'), ('(13400) 거부', '진단 포트(13400) 연결 거부'), ('접속 실패', '노트북에서 접속 안 됨'), ('무응답', '요청에 응답 없음')]
+def _ver_findings(rows):
+    bad = [(n, src) for g, n, v, src in rows if not v and (not ver_na(src))]
+    if not bad:
+        return
+    if not any((v for _, _, v, _ in rows)):
+        print('\n  %s▌%s %s차량 연결 안 됨%s  %s응답한 제어기 없음 (노트북 차량 네트워크 설정 확인)%s' % (RED, RESET, WHITE, RESET, GRAY, RESET))
+        return
+    print('\n  %s▌%s %s읽기 실패%s' % (YELLOW, RESET, WHITE, RESET))
+    used = set()
+    for key, what in VER_FINDINGS:
+        hit = [zone_label(n) for n, src in bad if key in src and n not in used]
+        if not hit:
+            continue
+        used.update((n for n, src in bad if key in src))
+        names = ', '.join(hit)
+        if ui_dw(names) <= 16:
+            print('    %s%s%s  %s%s%s' % (WHITE, kpad(names, 16), RESET, GRAY, what, RESET))
+        else:
+            print('    %s%s%s\n    %s%s%s%s' % (WHITE, names, RESET, ' ' * 18, GRAY, what, RESET))
+    for n, src in bad:
+        if n not in used:
+            print('    %s%s%s  %s%s%s' % (WHITE, kpad(zone_label(n), 16), RESET, GRAY, src, RESET))
+def _ui_cols():
+    if os.environ.get('COLUMNS', '').isdigit():
+        return int(os.environ['COLUMNS'])
+    for fd in (1, 2, 0):
+        try:
+            return os.get_terminal_size(fd).columns
+        except OSError:
+            pass
+    try:
+        with open('/dev/tty') as t:
+            return os.get_terminal_size(t.fileno()).columns
+    except OSError:
+        return None
+UI_W = max(60, min(90, (_ui_cols() or 94) - 4))
+UI_GREEN, UI_CYAN, UI_DIM = ('\x1b[1;32m', '\x1b[1;36m', '\x1b[2m')
+def ui_dw(t):
+    import unicodedata
+    t = re.sub('\\033\\[[0-9;]*m', '', str(t))
+    return sum((2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in t))
+def ui_box(title, left, right=''):
+    stamp = ' %s ─' % time.strftime('%Y-%m-%d %H:%M')
+    fill = UI_W - 2 - ui_dw('─ ' + title + ' ') - ui_dw(stamp)
+    print('  %s╭─ %s%s%s %s%s╮%s' % (GRAY, WHITE, title, GRAY, '─' * fill, stamp, RESET))
+    gap = UI_W - 4 - ui_dw(left) - ui_dw(right)
+    if gap < 1 and right:
+        for t in (left, right):
+            print('  %s│%s %s%s %s│%s' % (GRAY, RESET, t, ' ' * max(1, UI_W - 4 - ui_dw(t)), GRAY, RESET))
+    else:
+        print('  %s│%s %s%s%s %s│%s' % (GRAY, RESET, left, ' ' * max(1, gap), right, GRAY, RESET))
+    print('  %s╰%s╯%s' % (GRAY, '─' * (UI_W - 2), RESET))
+def ui_wrap(text, width):
+    lines, cur = ([], '')
+    for w in str(text).split(' '):
+        cand = cur + ' ' + w if cur else w
+        if ui_dw(cand) <= width or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+        while ui_dw(cur) > width:
+            n = 0
+            while ui_dw(cur[:n + 1]) <= width:
+                n += 1
+            lines.append(cur[:n])
+            cur = cur[n:]
+    return lines + [cur]
+def ui_rule():
+    print('\n  %s%s%s' % (GRAY, '─' * UI_W, RESET))
+def ui_veh():
+    return (os.environ.get('VT2_VEH_ID', '') or '').split('|')[0] or '-'
+def zone_label(name):
+    pre = 'CQS' if os.environ.get('VT2_ZONE_PREFIX') == 'CQS' else 'GCS'
+    for k, suf in (('GCS_LEFT', 'LH'), ('GCS_RIGHT', 'RH'), ('GCS_REAR', 'RR')):
+        if name.startswith(k):
+            return '%s %s%s' % (pre, suf, name[len(k):])
+    return {'AD_Main': 'AD Main', 'AD_MAIN': 'AD Main', 'AD_Sub': 'AD Sub', 'AD_SUB': 'AD Sub'}.get(name, name)
+
+DBS = {"default":{"ecus":{"AD_Main":["10.0.11.0",20689],"AD_Sub":["10.0.12.0",20691],"CWC":["10.0.0.61",20703],"GCS_LEFT":["10.0.0.49",20706],"GCS_REAR":["10.0.0.72",20708],"GCS_RIGHT":["10.0.0.38",20707],"IVI":["10.0.13.0",20690],"VC":["10.0.5.1",20705]},"alias":{"ADMain":"AD_Main","AD_Main":"AD_Main","ADMAIN":"AD_Main","AD_MAIN":"AD_Main","AD_Sub":"AD_Sub","AD_SUB":"AD_Sub","ADSUB":"AD_Sub","ADSub":"AD_Sub","CWC":"CWC","GCS_LEFT":"GCS_LEFT","GCSLEFT":"GCS_LEFT","GCSREAR":"GCS_REAR","GCS_REAR":"GCS_REAR","GCS_RIGHT":"GCS_RIGHT","GCSRIGHT":"GCS_RIGHT","IVI":"IVI","VC":"VC"}},"xp2":{"ecus":{"AD_Main":["10.0.11.0",20689],"AD_Sub":["10.0.12.0",20691],"CWC":["10.0.0.61",20703],"GCS_LEFT":["10.0.0.49",20706],"GCS_REAR":["10.0.0.72",20708],"GCS_RIGHT":["10.0.0.38",20707],"IVI":["10.0.13.0",20690],"VC":["10.0.5.0",20705]},"alias":{"ADMain":"AD_Main","AD_Main":"AD_Main","ADMAIN":"AD_Main","AD_MAIN":"AD_Main","AD_Sub":"AD_Sub","AD_SUB":"AD_Sub","ADSUB":"AD_Sub","ADSub":"AD_Sub","CWC":"CWC","GCS_LEFT":"GCS_LEFT","GCSLEFT":"GCS_LEFT","GCSREAR":"GCS_REAR","GCS_REAR":"GCS_REAR","GCS_RIGHT":"GCS_RIGHT","GCSRIGHT":"GCS_RIGHT","IVI":"IVI","VC":"VC"}}}
+
+LBM_PY = 'import json, os, re\ntxt = open(os.environ["LBM_RAW"], encoding="utf-8", errors="replace").read()\nV_CUT, V_REQ, V_CHG, I_PROT = 41.9, 42.25, 45.0, 42.0   # XP2 LBM 규정값 (위 주석)\nvmin, vmax = 40.0, 46.0                                  # 막대 표시 범위\nR, G, Y, W, C, GR, X = "\\033[1;31m", "\\033[1;32m", "\\033[1;33m", "\\033[1;37m", "\\033[1;36m", "\\033[90m", "\\033[0m"\nval, vseen = {}, set()\n# "| HAL/...::LowVoltageBatteryBase.<field>:<phase> | ... |" 다음 { ... } 블록 — 마지막 값만 유지\nfor m in re.finditer(r"LowVoltageBatteryBase\\.(\\w+):(actual|desired)[^\\n]*\\n(\\{.*?\\n\\})", txt, re.S):\n    try:\n        val[(m.group(1), m.group(2))] = next(iter(json.loads(m.group(3)).values()))\n        if m.group(1) == "voltage":\n            vseen.add(val[("voltage", "actual")])\n    except Exception:\n        pass\na = lambda k: val.get((k, "actual"))\nif not val:\n    print("  %s48V 배터리 신호 수신 없음%s — 차량 전원(IG)/AD_MAIN vapi 확인" % (R, X))\n    raise SystemExit\ndef bar(v, lo, hi, w=20):   # 80칸 안에 들어가게 (30 → 20, 2026-10-12)\n    n = max(0, min(w, round((v - lo) / (hi - lo) * w)))\n    return "█" * n + "░" * (w - n)\ndef kpad(t, w):\n    import unicodedata\n    return str(t) + " " * max(0, w - sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in str(t)))\ndef flag(ok, warn=False):\n    return (G + "정상" + X) if ok else ((Y + "주의" + X) if warn else (R + "이상" + X))\nprint("  %sLBM 진단%s  %s48V 배터리%s\\n" % (W, X, GR, X))\nv = a("voltage")\nif isinstance(v, (int, float)):\n    v = v / 1000.0 if v > 1000 else v          # mV 로 옴 (44482 → 44.48 V)\n    if v < V_CUT:   col, note = R, "저전압 차단(%.2fV) 이하" % V_CUT\n    elif v < V_REQ: col, note = Y, "충전 요청 구간(<%.2fV)" % V_REQ\n    elif v > V_CHG + 0.3: col, note = Y, "충전전압 %.0fV 초과" % V_CHG\n    else:           col, note = G, "정상 (%.2f~%.0fV)" % (V_REQ, V_CHG)\n    tgt = val.get(("ldc_voltage", "desired"))\n    print("  전압     %s%6.2f V%s  %s%s%s  %s%s" % (col, v, X, col, bar(v, vmin, vmax), X, note,\n        ("  %s· LDC 목표 %.2f V%s" % (GR, tgt, X)) if isinstance(tgt, (int, float)) else ""))\n    print("  %s         %-9s%s%s%s" % (GR, "", "40V" + " " * 6 + "41.9 차단 · 42.25 요청" + " " * 2 + "45 충전  46V", X, ""))\nelse:\n    print("  전압     %s-%s" % (R, X))\nsoc = a("state_of_charge")\nsoc = soc.get("percentage") if isinstance(soc, dict) else soc\nlbm_dead = not isinstance(a("voltage"), (int, float))   # 전압이 안 오면 LBM 자체가 안 보내는 중 — SOC 0 등은 기본값\nif lbm_dead:\n    print("  %s⚠ LBM 값 수신 없음 — 전압·온도·SOH 미수신, SOC 는 기본값(의미 없음)%s" % (R, X))\nelif isinstance(soc, (int, float)):\n    col = G if soc >= 50 else (Y if soc >= 30 else R)\n    print("  SOC      %s%6.1f %%%s  %s%s%s  %s" % (col, soc, X, col, bar(soc, 0, 100), X,\n          "30% 미만 — 자동 부팅 제한될 수 있음" if soc < 30 else ""))\ni = a("current")\nif isinstance(i, (int, float)):\n    # 단위 A (2026-10-12 사용자 확인). ponytail: 보호전류 I_PROT 판정은 아직 안 함 — 실측 범위 보고 추가\n    print("  전류     %8.1f A" % i)\nt = a("temperature")\nif isinstance(t, (int, float)) and t <= -10:\n    print("  %s저온(-40~-10℃) — 충전 유지 로직(idle/fault timer 정지) 적용 구간%s" % (Y, X))\nfor k, lab, unit in (("temperature", "온도", "°C"), ("state_of_health", "SOH", "%")):\n    x = a(k)\n    print("  %s  %s" % (kpad(lab, 7), ("%6.1f %s" % (x, unit)) if isinstance(x, (int, float)) else "-"))\nprint()\nchecks = [\n    ("동작 상태", a("operation_state"), a("operation_state") == "Normal"),\n    ("SOC 상태",  a("soc_state"),       a("soc_state") == "Normal"),\n    ("전압 범위", None if not isinstance(v, (int, float)) else "%.2f V" % v, isinstance(v, (int, float)) and v >= V_REQ),\n    ("충전 요청", None if a("recharge_required") is None else\n                  ("True (LDC 충전 중)" if a("recharge_required") and a("ldc_activated") else a("recharge_required")),\n                  a("recharge_required") is False or a("ldc_activated") is True),\n    ("LDC 금지",  a("ldc_inhibited"),   a("ldc_inhibited") is False),\n    ("LDC 동작",  a("ldc_activated"),   a("ldc_activated") is True),\n]\nfor lab, x, ok in checks:\n    if x is not None:\n        print("  %s %s %s" % (kpad(lab, 10), kpad(str(x), 12), flag(ok, warn=True)))\nn0 = len(checks)\ncs = a("charge_state")\nif cs is not None:\n    checks.append(("충전 상태", cs, cs != "Blocked"))\n# LVPM AC02: LBM CAN Timeout 이면 LDC 가 임시 고정전압 출력 — S0 42.7V / S2 이상 44.7V (2026-07 사양).\n# 정상 PI 제어 중엔 목표값이 계속 흔들리므로, 정확히 그 값에 붙어 있으면 의심.\ntgt = val.get(("ldc_voltage", "desired"))\nif isinstance(tgt, (int, float)):\n    fb = next((f for f in (42.7, 44.7) if abs(tgt - f) < 0.02), None)\n    checks.append(("LDC 목표",  "%.2f V" % tgt, fb is None))\n    if fb:\n        print("  %s⚠ LDC 목표 %.1fV = AC02 임시전압 값과 같음 (%s)%s" % (\n            Y, fb, "S0" if fb == 42.7 else "S2 이상", X))\nchecks.append(("LBM 갱신", "%d개 값" % len(vseen), len(vseen) > 1))   # 전압이 안 바뀌면 LBM CAN 끊김 의심\nfor lab, x, ok in checks[n0:]:\n    print("  %s %s %s" % (kpad(lab, 10), kpad("-" if x is None else str(x), 12), flag(ok, warn=True)))\nbad = [lab for lab, x, ok in checks if x is not None and not ok]\nif lbm_dead:\n    print("\\n  판정  %sLBM 신호 없음%s" % (R, X))\nelse:\n    print("\\n  판정  %s" % ((G + "LBM 정상" + X) if not bad else (Y + "확인 필요: " + ", ".join(bad) + X)))'
+
+# ---- vcheck 본체 (gen_vcheck.py 가 위 엔진 조각 뒤에 붙인다) ----------------------------
+# 메뉴 · 설치 · 비밀번호 · 차종 판별 · LBM 수집. 기능은 버전 체크와 LBM 점검 두 가지뿐.
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+CONF = os.path.expanduser("~/.config/vcheck/board.conf")
+AD_MAIN = "10.0.11.0"
+SSH_OPT = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"]
+REL = re.compile(r"^([0-9A-Fa-f]+)_([A-Za-z0-9]+)\.(v[0-9.]+)$")
+
+
+class DiagDB:
+    def __init__(self, t):
+        self.ecus, self._alias = t["ecus"], t["alias"]
+
+    def resolve(self, key):
+        if key in self.ecus:
+            return key
+        key = key.strip().replace(" ", "_")
+        for cand in (key, key.upper(), key.replace("_", ""), key.upper().replace("_", "")):
+            if cand in self._alias:
+                return self._alias[cand]
+        return None
+
+    def addressing(self, name):
+        ip, la = self.ecus[name]
+        return ip, la
+
+
+def load_pass():
+    try:
+        for ln in open(CONF, encoding="utf-8"):
+            if ln.startswith("BOARD_PASS="):
+                return ln.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def save_pass():
+    import getpass
+    try:
+        bp = getpass.getpass("  보드 root 비밀번호 (LBM 점검용 · 모르면 Enter): ")
+    except (EOFError, KeyboardInterrupt):   # Ctrl+C · 입력 끊김 = 저장 안 하고 넘어감 (다음에 다시 물음)
+        print("\n  취소 — 나중에: vcheck pass")
+        return
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("BOARD_PASS=%s\n" % bp)
+    print("  ✓ 저장됨 (%s)" % CONF if bp else "  ! 비워 둠 — LBM 점검 전에: vcheck pass")
+
+
+def ssh(host, cmd, tty=False, timeout=30):
+    pw = os.environ.get("VT_PASS", "")
+    if not pw or not shutil.which("sshpass"):
+        return None
+    env = dict(os.environ, SSHPASS=pw)
+    try:
+        return subprocess.run(["sshpass", "-e", "ssh"] + (["-tt"] if tty else []) + SSH_OPT + ["root@" + host, cmd],
+                              capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL).stdout
+    except Exception:
+        return None
+
+
+def identify():
+    """차종 판별 — 릴리스 꼴(빌드_차종.v버전) 인 첫 값 (VC 가 개발 빌드여도)."""
+    base = DiagDB(DBS["default"])
+    names = [n for n in (base.resolve(k) for k in ("VC", "CWC", "AD_Main", "IVI")) if n]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        vals = list(ex.map(lambda n: _ver_doip(*base.addressing(n))[0], names))
+    for v in vals:
+        m = REL.match(v or "")
+        if m:
+            os.environ["VT2_VEH_ID"] = "%s|%s|%s" % (m.group(2), m.group(3), m.group(1))
+            os.environ["VT2_ZONE_PREFIX"] = "CQS" if m.group(2).upper().startswith("NE1") else "GCS"
+            return DiagDB(DBS["xp2" if m.group(2).upper().startswith("XP2") else "default"])
+    os.environ.setdefault("VT2_ZONE_PREFIX", "GCS")
+    return base
+
+
+def vc_route():
+    """VC DoIP(10.0.5.1) 경로가 VLAN 으로 나가면 (부모 NIC, VLAN) — VC DoIP 는 untagged 만 받는다. 정상/판단불가면 None."""
+    try:
+        dev = re.search(r"\bdev (\S+)", subprocess.run(["ip", "route", "get", "10.0.5.1"], capture_output=True, text=True, timeout=2).stdout).group(1)
+        link = subprocess.run(["ip", "-o", "link", "show", "dev", dev], capture_output=True, text=True, timeout=2).stdout
+        return re.search(r"^\d+: [^@:]+@([^:]+):", link).group(1), dev
+    except Exception:
+        return None
+
+
+def net_vc(ask=True):
+    r = vc_route()
+    if not r:
+        print("  ✓ VC 진단 경로 정상 (또는 차량 랜 미연결)")
+        return 0
+    nic, vif = r
+    if ask:
+        print("  %s! VC 진단 경로가 VLAN(%s) 으로 나갑니다 — 이대로면 VC 는 '접속 실패'%s" % (YELLOW, vif, RESET))
+        try:
+            if input("  %s 에 VC 경로를 추가할까요? (sudo 비밀번호 필요 · 재부팅하면 풀림) [y/N] " % nic).strip().lower() != "y":
+                print("  %s건너뜀 — 나중에: vcheck net%s" % (GRAY, RESET))
+                return 1
+        except EOFError:
+            return 1
+    # VC DoIP 만 untagged. 10.0.5.0(/32) 은 VLAN 에 남긴다 (XP2 VC·DDS)
+    cmd = ("ip addr replace 10.0.128.2/16 dev {n} noprefixroute && "
+           "ip route replace 10.0.5.0/24 dev {n} src 10.0.128.2 metric 50 && "
+           "ip route replace 10.0.5.0/32 dev {v} metric 40").format(n=shlex.quote(nic), v=shlex.quote(vif))
+    ok = subprocess.run(["sudo", "sh", "-c", cmd]).returncode == 0
+    print("  %s%s" % ("✓ VC 경로 추가됨 (%s untagged)" % nic if ok else RED + "✖ 설정 실패 — 위 메시지를 알려주세요", RESET))
+    return 0 if ok else 1
+
+
+def do_ver(full):
+    if not os.environ.get("VT_PASS"):
+        print("  %s(보드 비밀번호가 없어 CWC_MCU 는 못 읽습니다 — vcheck pass)%s" % (GRAY, RESET))
+    db = identify()
+    if db.addressing("VC")[0] == "10.0.5.1" and vc_route() and sys.stdin.isatty():
+        net_vc()
+    kf = None
+    if full and os.environ.get("VT_PASS"):   # 같은 차의 '마지막으로 읽은 값' 키 — 프로토 차는 VIN 이 0 이라 보드 Serial
+        import threading
+        kf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".key")
+        kf.close()
+        os.environ["VT2_CARKEY_FILE"] = kf.name
+
+        def _ser():
+            out = ssh(AD_MAIN, "akit_info -i n 2>/dev/null") or ""
+            ser = [re.sub(r"[^A-Za-z0-9]", "", l) for l in out.splitlines() if l.strip()]
+            open(kf.name, "w").write(ser[-1] if ser else "")
+        threading.Thread(target=_ser, daemon=True).start()
+    try:
+        cmd_versions(db, ["--all"] if full else [])
+    finally:
+        if kf:
+            os.unlink(kf.name)
+
+
+def do_lbm():
+    if not os.environ.get("VT_PASS"):
+        print("  %s✖ 보드 비밀번호가 없습니다 — vcheck pass 로 저장한 뒤 다시%s" % (RED, RESET))
+        return 1
+    if not shutil.which("sshpass"):
+        print("  %s✖ sshpass 가 없습니다 — sudo apt install sshpass%s" % (RED, RESET))
+        return 1
+    raw = ""
+    for i in (1, 2):   # DDS discovery 가 늦으면 첫 회는 빈손일 때가 있어 1회 재시도
+        print("  %s48V 배터리 신호 수집 중... (10초)%s" % (CYAN, RESET), flush=True)
+        out = ssh(AD_MAIN, "bash -l -c 'vapi echo -i \"*LowVoltageBatteryBase*\" & sleep 10; kill $!'", tty=True) or ""
+        raw = re.sub(r"\x1b\[[0-9;]*m", "", out).replace("\r", "")
+        if "LowVoltageBatteryBase.voltage:actual" in raw:
+            break
+    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as fh:
+        fh.write(raw)
+    try:
+        os.environ["LBM_RAW"] = fh.name
+        exec(compile(LBM_PY, "lbm", "exec"), {"__name__": "__lbm__"})
+    finally:
+        os.unlink(fh.name)
+    return 0
+
+
+def install():
+    me = os.path.abspath(sys.argv[0])
+    bindir = os.path.expanduser("~/.local/bin")
+    os.makedirs(bindir, exist_ok=True)
+    link = os.path.join(bindir, "vcheck")
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(me, link)
+    print("  ✓ 명령어: vcheck")
+    if not shutil.which("sshpass"):
+        print("  ! sshpass 없음 — LBM 점검에 필요 (sudo apt install sshpass)")
+    if os.path.exists(CONF):
+        print("  ✓ 보드 비밀번호 설정됨")
+    elif sys.stdin.isatty():
+        save_pass()
+    if bindir not in os.environ.get("PATH", "").split(":"):
+        rc = os.path.expanduser("~/.bashrc")
+        if "HOME/.local/bin" not in (open(rc).read() if os.path.exists(rc) else ""):
+            with open(rc, "a") as fh:
+                fh.write('export PATH="$HOME/.local/bin:$PATH"\n')
+        print("  ! 이 창에서 바로 쓰려면:  source ~/.bashrc")
+
+
+def menu():
+    while True:
+        os.system("clear")
+        print("  %svcheck%s  %s버전 체크 · LBM 점검%s\n" % (WHITE, RESET, GRAY, RESET))
+        print("   %s[1]%s 버전 체크 — 본체      %sAD·VC·IVI·CWC·CQS/GCS 등, 약 3초%s" % (YELLOW, RESET, GRAY, RESET))
+        print("   %s[2]%s 버전 체크 — 전체      %s하위 제어기까지, 약 40초%s" % (YELLOW, RESET, GRAY, RESET))
+        print("   %s[3]%s LBM 점검              %s48V 배터리 전압·SOC·상태, 약 10초%s\n" % (YELLOW, RESET, GRAY, RESET))
+        print("   %s[q]%s 종료\n" % (YELLOW, RESET))
+        try:
+            a = input("  선택 > ").strip().lower()
+        except EOFError:
+            return
+        if a == "q":
+            return
+        if a not in ("1", "2", "3"):
+            continue
+        print()
+        run(a)
+        try:
+            input("\n  Enter = 메뉴로 ")
+        except EOFError:
+            return
+
+
+def run(a):
+    try:
+        if a == "3":
+            return do_lbm()
+        do_ver(a == "2")
+    except SystemExit as e:
+        return e.code
+    except KeyboardInterrupt:
+        print("\n  중단")
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "install":
+        install()
+        raise SystemExit(0)
+    if arg == "net":
+        raise SystemExit(net_vc(ask=False))
+    if arg == "pass":
+        save_pass()
+        raise SystemExit(0)
+    if not os.path.exists(CONF) and sys.stdin.isatty():
+        save_pass()
+    pw = load_pass()
+    if pw:
+        os.environ["VT_PASS"] = pw
+    if not arg:
+        menu()
+    elif arg in ("ver", "all", "lbm"):
+        raise SystemExit(run({"ver": "1", "all": "2", "lbm": "3"}[arg]) or 0)
+    else:
+        print("사용: vcheck [ver|all|lbm|pass|net|install]")
+        raise SystemExit(2)
+
