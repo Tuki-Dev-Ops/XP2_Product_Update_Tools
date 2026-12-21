@@ -1,0 +1,12 @@
+#!/bin/bash
+# 업데이트 스크립트(CWC flash_full_image.sh · AD flash_tool)가 부르는 gzip 을 pigz(멀티코어)로.
+# 출력은 표준 gzip 이라 차량 쪽 gzip -d 로 그대로 풀린다. pigz 가 없거나 실패하면 원래 gzip.
+PATH=${PATH//"${0%/*}:"/}   # 자기 폴더를 빼고 진짜 명령을 찾는다 (자기 자신 재호출 방지)
+command -v gzip >/dev/null 2>&1 || { echo "gzip: 명령이 없습니다 (sudo apt install gzip)" >&2; exit 127; }
+command -v pigz >/dev/null 2>&1 || exec gzip "$@"
+pigz "$@" && exit 0
+rc=$?
+# pigz 실패: 파일 인자면 원본이 그대로 남아 있으니 gzip 으로 한 번 더 (pigz 는 성공해야 원본을 지운다).
+# 표준입력(파이프)은 이미 읽혀서 다시 할 수 없으니 실패 코드를 그대로 돌려준다.
+for a; do [[ $a != -* && -f $a ]] && { echo "gzip(pigz) 실패($rc) — gzip 으로 다시 시도: $a" >&2; exec gzip "$@"; }; done
+exit "$rc"

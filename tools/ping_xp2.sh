@@ -31,15 +31,23 @@ for i in "${!TARGETS[@]}"; do
  fi
 done
 rule
-if ((fail == 0)); then printf '%s  ✔ 9/9 연결 OK%s\n' "$GREEN" "$RESET"; exit 0; fi
+if ((fail == 0)); then printf '%s  ✔ %d/%d 연결 OK%s\n' "$GREEN" "${#TARGETS[@]}" "${#TARGETS[@]}" "$RESET"; exit 0; fi
 printf '%s  ✖ %d/%d 응답 없음%s\n' "$RED" "$fail" "${#TARGETS[@]}" "$RESET"
-# 전부 실패면 대개 차량 쪽이 아니라 PC 네트워크 문제 — 원인 힌트
+# 원인 힌트 — 전부 실패면 대개 차량이 아니라 PC 쪽(케이블 · VLAN · VPN) 문제
 dev=$(ip -o route get 10.0.11.0 2>/dev/null | grep -oE 'dev [^ ]+' | cut -d' ' -f2)
+lan=; for n in /sys/class/net/en*; do [[ $(cat "$n/carrier" 2>/dev/null) == 1 ]] && { lan=${n##*/}; break; }; done
 if ((fail == ${#TARGETS[@]})); then
  case $dev in
-  *.129|vlan129) echo '  → VLAN은 있습니다. 케이블 · 차량 전원(IG) · 스위치를 확인하세요.';;
+  *.129|vlan129) echo '  → VLAN 129 는 있습니다. 케이블 · 차량 전원(IG ON) · 스위치를 확인하세요.';;
   CloudflareWARP) echo '  → 차량 대역이 Cloudflare WARP 터널로 나갑니다. WARP 분할 터널에서 10.0.0.0/8 · 10.42.0.0/16을 제외하세요.';;
-  *) echo "  → 10.0.x 경로가 VLAN이 아닙니다(${dev:-없음}). 메인 메뉴 7 VLAN 129에서 설정하세요.";;
+  *) if [[ -z $lan ]]; then echo '  → 유선 랜이 연결되어 있지 않습니다. OBD 케이블 · USB 랜 어댑터를 확인하세요.'
+     else echo "  → 유선 랜 $lan 은 연결됐지만 VLAN 129 가 없습니다(경로 ${dev:-없음}). [SETUP › VLAN 129] 를 실행하세요 — AD 업데이트는 시작 시 자동 설정합니다."; fi;;
  esac
+else
+ for g in 'GCS 10.42.' 'IVI 10.0.1[34]' 'AD 10.0.1[12]'; do   # 한 장비 묶음만 전부 실패 → 그 장비 전원 · 부팅 문제
+  read -r gn gp <<<"$g"; tot=0 bad=0
+  for i in "${!TARGETS[@]}"; do read -r _ ip <<<"${TARGETS[i]}"; [[ $ip =~ ^$gp ]] || continue; ((tot++)); [[ -s $tmp/$i ]] || ((bad++)); done
+  ((tot && bad == tot)) && echo "  → $gn 만 전부 응답 없음 — $gn 전원 · 부팅 상태를 확인하세요."
+ done
 fi
 exit 1

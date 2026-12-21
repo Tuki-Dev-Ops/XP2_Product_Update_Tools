@@ -457,7 +457,18 @@ def cmd_versions(db, args):
     with ThreadPoolExecutor(max_workers=16) as ex:
         cqs = os.environ.get('VT2_ZONE_PREFIX') == 'CQS'
         kn_fut = ex.submit(lambda: {} if '--no-kn' in args else ver_gcs_kn(kn_force))
-        res = list(ex.map(lambda j: j[2](), jobs))
+        completed = [0]
+        def run_job(job):
+            group, name, fn = job
+            print('  진행률 %d%% — %s 조회 시작' % (
+                int(completed[0] * 100 / max(1, len(jobs))), zone_label(name)), flush=True)
+            try:
+                return fn()
+            finally:
+                completed[0] += 1
+                print('  진행률 %d%% — %s 조회 완료' % (
+                    int(completed[0] * 100 / max(1, len(jobs))), zone_label(name)), flush=True)
+        res = list(ex.map(run_job, jobs))
         ap_dead = {n for (g, n, _), (v, src) in zip(jobs, res) if g == 'AP' and src == '접속 실패'}
         gw_fut = {gw: ex.submit(_ver_via_gateway, GATEWAY or db.addressing(db.resolve(gw))[0], [la for _, la in subs]) for gw, subs in gws.items() if db.resolve(gw) not in ap_dead}
         kn = kn_fut.result()
@@ -573,7 +584,9 @@ def _ver_report(rows, la_map, major, same):
     rows_all, rows = (rows, [r for r in rows if not na(r)])
     ok = sum((1 for r in rows if r[2]))
     diff = [zone_label(n) for g, n, v, _ in rows if v and g in ('AP', 'MCU') and (not same(v))]
-    ui_box('SW 버전 조회', '차량 %s%s%s   기준 릴리스 %s%s%s' % (WHITE, ui_veh(), RESET, UI_GREEN, major or '-', RESET), '%s응답 %d / %d%s' % (UI_CYAN, ok, len(rows), RESET))
+    diff_text = ('  다름 %s%d개%s' % (YELLOW, len(diff), RESET)) if diff else ('  다름 %s0개%s' % (GRAY, RESET))
+    ui_box('SW 버전 조회', '차량 %s%s%s   기준 릴리스 %s%s%s' % (WHITE, ui_veh(), RESET, UI_GREEN, major or '-', RESET),
+           '%s응답 %d / %d%s%s%s' % (UI_CYAN, ok, len(rows), RESET, diff_text, RESET))
     if not ok:
         _ver_findings(rows_all)
         return

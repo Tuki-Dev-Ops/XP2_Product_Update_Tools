@@ -3,7 +3,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gui"))
-from progress import secret, LineFeed, classify  # noqa: E402
+from progress import auto_answer, hint, options, secret, LineFeed, classify, is_input_prompt, percentage  # noqa: E402
 
 cases = {
     "[19:19:59] === [Step 2] Connecting via SSH ===": ("step", "Step 2 · Connecting via SSH"),
@@ -22,6 +22,13 @@ cases = {
     '2026-12-15 13:57:12+09:00에 스크립트 끝남 [COMMAND_EXIT_CODE="1"]': None,
     'Script started on 2026-12-15 13:57:11+09:00 [COMMAND="x" TERM="xterm"]': None,
     "[19:19:53] Target Firmware: hpc-ad-qc8650": ("info", "Target Firmware: hpc-ad-qc8650"),
+    "  === [Step 2/4] adb root · reboot bootloader ===": ("step", "Step 2/4 · adb root · reboot bootloader"),
+    "  [CMD] adb reboot bootloader": ("cmd", "adb reboot bootloader"),
+    "++[CMD] fastboot flash aop_a aop.mbn": ("cmd", "fastboot flash aop_a aop.mbn"),
+    "+[CMD] echo 'flash done'": None,
+    "+[CMD] '[' 0 -eq 3 ']'": None,
+    "+[CMD] result=0": None,
+    "  [CMD] VLAN_AUTO=1 bash setup/vlan.sh": ("cmd", "VLAN_AUTO=1 bash setup/vlan.sh"),
 }
 for line, want in cases.items():
     got = classify(line)
@@ -31,7 +38,47 @@ f = LineFeed()
 assert f.feed("a\r\nprog 10%\rprog 100%\nhalf") == ["a", "prog 100%"]
 assert f.partial() == "half"
 assert f.feed("-line\n  ❯ ") == ["half-line"] and f.partial() == "  ❯ "
+assert f.feed("x" * 10000 + "\rlatest") == []
+assert f.partial() == "latest"
+f = LineFeed()
+assert f.feed("100%\r") == [] and f.partial() == ""
+assert f.feed("\n") == ["100%"]
+menu = ["IVI  v0.7.1.1", "", "1  Start", "2  Version Change", "3  Exit", "", "선택"]
+assert is_input_prompt(menu, "❯")  # xp2console 메뉴 프롬프트 → 버튼 (안 되면 RUNNING 에서 멈춤)
+assert is_input_prompt(["MCU  Target  0.7.1.1", "1  XVC", "6  All", "선택"], "  ❯ ")
+assert not is_input_prompt(["Flashing"], "Flashing Total 81.0% (580/716)")
+cwc = ["  1  USB · adb → EDL → nand + emmc", "  2  SSH · 10.0.0.61 → emmc", "", "  업데이트 방식"]
+assert options(cwc, "  ❯ ") == [("1", "USB · adb → EDL → nand + emmc"), ("2", "SSH · 10.0.0.61 → emmc")]
+cwc3 = cwc[:2] + ["  3  SSH · flash_tool → nand + emmc"] + cwc[2:]
+assert options(cwc3, "  ❯ ")[2] == ("3", "SSH · flash_tool → nand + emmc")
+assert hint(["Password 1/2: "]).startswith("①") and hint(["Password 2/2: "]).startswith("②")
+assert secret(["  재부팅 후 비밀번호 (재부팅 전과 같으면 Enter)"], "  ❯ ")  # Enter 안내가 있어도 가린 입력창
+assert secret([], "Password before reboot: ")
+assert classify("  [TOTAL] 41") == ("total", "41")
+assert classify("11:33:55: INFO: {<program> FILE: 'boot.img'}") == ("sub", "boot.img")
+assert hint([], "Password before reboot: ").startswith("① 지금 CWC")
+assert hint(["  재부팅 후 비밀번호 (재부팅 전과 같으면 Enter)"], "  ❯ ").startswith("② 업데이트 후")
+assert "우분투" in hint([], "[sudo] a11966 암호: ")
+assert hint([], "root@10.0.11.0's password: ").startswith("AD 비밀번호")
+assert hint(["  1  Start"], "  ❯ ") is None
+# 진행 출력은 입력 대기가 아니다 — 지난 줄의 'Password before reboot:' 가 남아 있어도
+ssh = ["### Start full-flashing without nand (SSH Mode)", "Password before reboot: ", "### ping for up state"]
+for p in ("### wait for ssh responsiveness", "### wait for ssh responsiveness.", ".", "..........."):
+    assert not is_input_prompt(ssh, p), p
+assert is_input_prompt(ssh, "Password before reboot: ")
+assert auto_answer([], "Does the disk layout look correct? (Y/N): ")[0] == "y"
+assert auto_answer([], "Password before reboot: ") is None
 print("progress OK")
+
+assert percentage("  진행률  81%  580/716") == 81.0
+assert percentage("Flashing Total |████| 81.0% (580/716)") == 81.0
+assert round(percentage("Flashing Total [10.0.12.0] 121/716"), 1) == 16.9
+assert percentage("작업 진행 중") is None
+assert not is_input_prompt([], "Flashing Total [10.0.12.0] |")
+assert not is_input_prompt([], "Flashing Total [10.0.12.0] | | 81.0% (580/716)")
+assert is_input_prompt([], "비밀번호:")
+assert is_input_prompt(["대상 업데이트를 시작할까요?"], "대상 업데이트를 시작할까요? [Y/N]")
+print("percentage OK")
 
 # 입력 대기 버튼
 from progress import options  # noqa: E402
@@ -40,6 +87,8 @@ assert options(["  1  N", "  2  K", "  3  N → K"], "❯") == [("1", "N"), ("2"
 assert options(["   [1] 기본 IVI 경로 즉시 업데이트 (v0.7.1.1-001 / ff_all.sh)", "   [0] 메인 메뉴로 복귀", "────", "IVI MODE (1 / 2 / 3 / 0)"], "> ") \
     == [("1", "기본 IVI 경로 즉시 업데이트"), ("0", "메인 메뉴로 복귀")]
 assert options(["  AD flash", "  시작할까요? [y/N]"], "❯") == [("y", "Start"), ("n", "Stop")]
+assert options(["  대상 v0.7.1.1 버전으로 업데이트할까요? [y/N]"], "❯") \
+    == [("y", "Start"), ("n", "Stop")]
 assert options(["### layout"], "Does the disk layout look correct? (Y/N):") == [("y", "Yes"), ("n", "No")]
 # 비밀번호는 위에 메뉴·y/N 이 남아 있어도 입력 필드(선택지 없음) + 가림
 menu = ["  1  Start", "  2  Version Change", "  3  Exit", "", "  선택", "  ❯ 1", "  CWC — v0.7.1.1", "  === [Step 4] nand ==="]

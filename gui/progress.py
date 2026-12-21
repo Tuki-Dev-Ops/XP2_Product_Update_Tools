@@ -6,6 +6,9 @@ classify(line) -> (종류, 문구) | None
   row_ok/row_fail  독립 결과 한 줄 (PING 대상별 등)
   warn      주의 한 줄
   info      현재 단계의 상세 문구로만 표시
+  cmd       실행된 명령 (xp2console 의 [CMD] 줄 · ff_all.sh xtrace 의 +[CMD] 줄)
+  total     지금 단계에서 처리할 항목 수 (xp2console 의 [TOTAL] n 줄)
+  sub       단계 안 항목 하나 끝남 (CWC nand fh_loader 의 FILE 줄)
 """
 import re
 
@@ -14,9 +17,14 @@ TS = re.compile(r"^\[\d\d:\d\d:\d\d\]\s*")          # flash_tool 로그의 [hh:m
 RULER = set("━─═-=┌└│┐┘┃ ·")
 SCRIPT_NOISE = re.compile(r"COMMAND_EXIT_CODE=|^(?:Script|스크립트) (?:started|done|시작|끝남)")  # util-linux script 머리/꼬리
 
+CMD = re.compile(r"^\+*\[CMD\]\s*(.+)")
+# xtrace 잡음: 셸 내장·대입·조건식은 명령 목록에서 뺀다
+CMD_NOISE = re.compile(r"^(?:(?:echo|printf|test|local|read|sleep|true|false|cd|set|export|shift|return|exit|:|declare|unset|trap)(?:\s|$)|'?\[\[?'?\s|\w+=\S*$)")
+
 RULES = [
-    # flash_tool (AD/CWC):  === [Step 2] Connecting via SSH ===
-    (re.compile(r"=== \[Step (\d+)\] (.+?) ==="), "step", lambda m: f"Step {m[1]} · {m[2]}"),
+    # flash_tool (AD/CWC):  === [Step 2] Connecting via SSH ===   xp2console stp:  === [Step 2/4] … ===
+    (re.compile(r"=== \[Step (\d+)(?:/(\d+))?\] (.+?) ==="), "step",
+     lambda m: f"Step {m[1]}{'/' + m[2] if m[2] else ''} · {m[3]}"),
     # setup/*.sh (common.sh):  단계 03 / 07  |  warp-svc 데몬 확인
     (re.compile(r"단계 \d+ / \d+\s*\|\s*(.+)"), "step", lambda m: m[1]),
     # blackice:  │ >> FASTBOOT INTERFACE HANDSHAKE
@@ -39,10 +47,40 @@ def clean(s):
     return TS.sub("", ANSI.sub("", s)).strip()
 
 
+PERCENT = re.compile(r"(?:진행률\s*)?(\d{1,3}(?:\.\d+)?)\s*%")
+COUNT_PERCENT = re.compile(r"(?:^|[^\d])(\d+)\s*/\s*(\d+)(?!\d)")
+
+
+def percentage(line):
+    """스크립트가 내보낸 실제 퍼센트만 추출한다 (예: 진행률 81%, 81.0%)."""
+    s = clean(line)
+    m = PERCENT.search(s)
+    if m:
+        value = float(m[1])
+    else:
+        m = COUNT_PERCENT.search(s)
+        if not m:
+            return None
+        done, total = int(m[1]), int(m[2])
+        if total <= 0:
+            return None
+        value = done * 100.0 / total
+    return min(max(value, 0.0), 100.0)
+
+
 def classify(line):
     s = clean(line)
     if not s or set(s) <= RULER or SCRIPT_NOISE.search(s):
         return None
+    m = re.match(r"^\[TOTAL\]\s*(\d+)", s)
+    if m:
+        return "total", m[1]
+    m = re.search(r"\{<program> FILE: '([^']+)'\}", s)  # fh_loader (CWC nand)
+    if m:
+        return "sub", m[1]
+    m = CMD.match(s)
+    if m:
+        return None if CMD_NOISE.match(m[1]) else ("cmd", m[1])
     for rx, kind, fmt in RULES:
         m = rx.search(s)
         if m:
@@ -59,7 +97,13 @@ class LineFeed:
     def feed(self, text):
         self.buf += text
         *lines, self.buf = self.buf.split("\n")
-        return [l.rstrip("\r").rsplit("\r", 1)[-1] for l in lines]
+        completed = [l.rstrip("\r").rsplit("\r", 1)[-1] for l in lines]
+        if "\r" in self.buf:
+            if self.buf.endswith("\r"):
+                self.buf = self.buf[:-1].rsplit("\r", 1)[-1] + "\r"
+            else:
+                self.buf = self.buf.rsplit("\r", 1)[-1]
+        return completed
 
     def partial(self):
         return self.buf.rsplit("\r", 1)[-1]
@@ -86,12 +130,41 @@ def secret(lines, prompt=""):
     return bool(SECRET.search(q)) and not YESNO.search(q)
 
 
+def is_input_prompt(lines, prompt=""):
+    """진행 출력(### wait… · 점 · %)이 아닌 실제 입력 프롬프트만 True — 판단은 지금 묻는 줄로만 (지난 출력의 'Password' 등은 무시)."""
+    prompt = clean(prompt)
+    if not prompt or re.fullmatch(r"[.\s·•]*", prompt) or percentage(prompt) is not None:
+        return False
+    q = question(lines, prompt)
+    if secret(lines, prompt) or YESNO.search(q):
+        return True
+    if re.search(r"\benter\b|엔터|계속하려면", q, re.I):
+        return True
+    if re.search(r"[?:>❯\]]\s*$", prompt):  # ❯ = xp2console ask 프롬프트 (메뉴 · 값 입력)
+        return True
+    return bool(options(lines, prompt))  # 바로 위에 선택 메뉴가 있으면 입력 대기
+
+
+# 사용자에게 묻지 않고 앱이 대신 답하는 질문 (업데이트 선택 · 비밀번호만 사람에게)
+AUTO = [
+    (re.compile(r"Does the disk layout look correct", re.I), "y", "디스크 레이아웃 확인 → y (CWC 스크립트 기본값)"),
+]
+
+
+def auto_answer(lines, prompt=""):
+    """(보낼 키, 기록 문구) | None"""
+    q = question(lines, prompt) + " " + clean(prompt)
+    return next(((key, why) for rx, key, why in AUTO if rx.search(q)), None)
+
+
 def options(lines, prompt=""):
     """최근 출력 줄들(clean 된 것)과 프롬프트로 [(보낼 키, 버튼 이름)] — 못 찾으면 []."""
     if secret(lines, prompt):  # sudo · ssh · 보드 비밀번호 → 버튼 대신 입력 필드 (위에 남은 메뉴·y/N 보다 우선)
         return []
     tail = " ".join([prompt] + [l for l in lines[-2:]])
-    if YESNO.search(tail):  # 시작/적용 확인은 Start/Stop, 그 밖의 질문(디스크 레이아웃 등)은 Yes/No
+    if YESNO.search(tail):
+        if re.search(r"업데이트할까요", tail):
+            return [("y", "Start"), ("n", "Stop")]
         go = re.search(r"시작|적용|start|진행", tail, re.I)
         return [("y", "Start" if go else "Yes"), ("n", "Stop" if go else "No")]
     if "enter" in (prompt + " " + (lines[-1] if lines else "")).lower():
@@ -109,3 +182,23 @@ def options(lines, prompt=""):
             if gap > 2:  # 질문 줄(선택 · 프롬프트) 위로 다른 출력이 있으면 옛 메뉴 → 선택지 없음(입력 필드)
                 return []
     return opts
+
+
+# ── 입력 대기 안내: 무엇을 넣어야 하는지 (비밀번호 종류 등) ─────────────────
+HINTS = [
+    (re.compile(r"Password 1/2", re.I), "① CWC 비밀번호 — 업데이트 가이드의 CWC 비밀번호 (지금 · 재부팅 전)"),
+    (re.compile(r"Password 2/2", re.I), "② 업데이트 후 CWC 비밀번호 — 재부팅 전과 같으면 같은 값"),
+    (re.compile(r"Password before reboot", re.I), "① 지금 CWC 비밀번호 — 업데이트 가이드의 CWC 비밀번호 (재부팅 전)"),
+    (re.compile(r"Password after reboot|재부팅 후 비밀번호", re.I), "② 업데이트 후 CWC 비밀번호 — 재부팅 전과 같으면 비워 두고 Enter"),
+    (re.compile(r"\[sudo\]|password for \S+:|sudo .*(?:암호|password)", re.I), "이 PC(우분투) 로그인 비밀번호 — 장비 비밀번호가 아닙니다"),
+    (re.compile(r"10\.0\.1[12]\.0.*(?:password|암호)", re.I), "AD 비밀번호 — 업데이트 가이드의 AD 비밀번호"),
+    (re.compile(r"10\.0\.0\.61.*(?:password|암호)", re.I), "CWC 비밀번호 — 업데이트 가이드의 CWC 비밀번호"),
+    (re.compile(r"Does the disk layout look correct", re.I), "위 파티션 표가 정상(오류 없이 출력)이면 Yes"),
+    (re.compile(r"업데이트 방식"), "1 USB — nand + emmc (기본) · 2 SSH — emmc만 · 3 SSH flash_tool — nand + emmc (USB 불필요)"),
+]
+
+
+def hint(lines, prompt=""):
+    """지금 입력창에 무엇을 넣어야 하는지 한 줄 안내 — 모르면 None."""
+    q = question(lines, prompt) + " " + clean(prompt)
+    return next((text for rx, text in HINTS if rx.search(q)), None)

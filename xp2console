@@ -2,8 +2,10 @@
 # XP2 Console — AD · IVI · CWC · MCU · Version Check · PING · Set-Up 통합 런처
 set -u
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export PATH="$HERE/lib/shim:$PATH"   # gzip → pigz (멀티코어 압축) — CWC emmc · AD 조각 압축이 빨라짐
 source "$HERE/lib/theme.sh"
 
+MCU_VER=${VER:-}   # 앱이 고른 버전 — AP 폴더에 같은 버전이 없어 VER 가 바뀌어도 MCU 는 이 버전 폴더로
 AP_BASE="${AP_BASE:-$HOME/Documents/AP}"          # 그 아래 '<버전> Version' 폴더들
 T32_BIN="${T32_BIN:-$HOME/Documents/T32/bin/pc_linux64}"
 [[ -x $T32_BIN/t32marm64 ]] || { f=$(find "$HOME/Documents" "$HOME" /opt -maxdepth 6 -type f -name t32marm64 -not -path '*/.*' 2>/dev/null | head -1); [[ -n $f ]] && T32_BIN=${f%/*}; }
@@ -13,12 +15,14 @@ APP_VER="1.1.0"
 trap 'echo' INT
 
 # ── 버전 폴더 기반 실행 파일 탐색 ──────────────────────────────
-versions(){ find "$AP_BASE" -mindepth 1 -maxdepth 1 -type d -name '* Version' -printf '%f\n' 2>/dev/null | sed 's/ Version$//' | sort -V; }
+# 버전 폴더: '<버전> Version' 또는 공백 없는 '<버전>Version' 둘 다
+versions(){ find "$AP_BASE" -mindepth 1 -maxdepth 1 -type d -name '*Version' -printf '%f\n' 2>/dev/null | sed -E 's/[ _]?Version$//' | sort -uV; }
+vdir(){ local s; for s in " " "_" ""; do [[ -d "$1/$2${s}Version" ]] && { echo "$1/$2${s}Version"; return; }; done; echo "$1/$2 Version"; }   # '0.6.3 Version' · '0.6.3_Version' · '0.6.3Version'
 # newest <폴더> <find 조건...> : 하위 버전 폴더명(…v0.7.1.1-003) 기준 최신 1개
 newest(){ local d=$1; shift; [[ -d $d ]] && find "$d" -type f "$@" 2>/dev/null | sort -V | tail -1; }
 resolve(){
- [[ -n ${VER:-} && -d "$AP_BASE/$VER Version" ]] || VER=$(versions | tail -1)
- AP_ROOT="$AP_BASE/$VER Version"
+ [[ -n ${VER:-} && -d $(vdir "$AP_BASE" "$VER") ]] || VER=$(versions | tail -1)
+ AP_ROOT=$(vdir "$AP_BASE" "$VER")
  AD_TOOL=$(newest "$AP_ROOT/AD" -name flash_tool -perm -u+x)
  CWC_TOOL=$(newest "$AP_ROOT/CWC" -name flash_full_image.sh -perm -u+x)   # shortcut: nand 스크립트만 있는 구 패키지는 미지원 — 필요해지면 추가
  IVI_SCRIPT=$(newest "$AP_ROOT/IVI" -name 'ff_all*.sh')
@@ -35,10 +39,12 @@ dot(){
  printf '  %s●%s %-4s %s%-28s%s %s%s%s\n' "$c" "$RESET" "$2" "$c" "$3" "$RESET" "$DIM" "${4:-}" "$RESET"
 }
 probe(){ timeout 1 bash -c "</dev/tcp/$1/22" 2>/dev/null; }   # flash_tool 이 붙는 ssh 포트
+# obd_lan: 링크(carrier)가 올라온 유선 랜 이름 — 차량 OBD 케이블이 꽂혔는지 (와이파이 제외)
+obd_lan(){ local n; for n in /sys/class/net/en*; do [[ $(cat "$n/carrier" 2>/dev/null) == 1 ]] && { echo "${n##*/}"; return 0; }; done; return 1; }
 
 # 장비별 연결 인식 → 업데이트 준비 여부 (읽기 전용 점검만)
 status(){
- local usb fb m=0 s=0 c=0 pm ps pc a h ivi_adb= cwc_adb=
+ local usb fb m=0 s=0 c=0 pm ps pc a h l ivi_adb= cwc_adb=
  probe 10.0.11.0 & pm=$!; probe 10.0.12.0 & ps=$!; probe 10.0.0.61 & pc=$!
  usb=$(lsusb 2>/dev/null)
  [[ -z ${LIGHT:-} ]] && fb=$(timeout 2 fastboot devices 2>/dev/null)
@@ -52,7 +58,12 @@ status(){
  elif ((m && s)); then dot ok AD Ready 'Main 10.0.11.0 · Sub 10.0.12.0'
  elif ((m)); then dot warn AD 'Main Ready · Sub Failed' 'SSH 10.0.12.0 응답 없음'
  elif ((s)); then dot warn AD 'Sub Ready · Main Failed' 'SSH 10.0.11.0 응답 없음'
+ elif l=$(obd_lan) && [[ $(vlan_dev) != *.129 && $(vlan_dev) != vlan129 ]]; then dot warn AD 'VLAN 필요' "유선 랜 $l 연결됨 · 시작하면 VLAN 129 자동 설정"
  else dot bad AD Failed 'SSH Main/Sub 응답 없음'; fi
+ # NET: 차량 네트워크 — Version Check 가 쓰는 경로
+ if ((m || s || c)); then dot ok NET Vehicle '차량 응답 있음'
+ elif l=$(obd_lan); then dot warn NET 'LAN only' "유선 랜 $l 링크만 있음 · 차량 응답 없음 (IG · VLAN 확인)"
+ else dot bad NET 'No LAN' '차량 유선(OBD) 랜이 연결되어 있지 않습니다'; fi
  if [[ -n ${LIGHT:-} ]]; then :
  elif [[ -z $IVI_SCRIPT ]]; then dot off IVI 'No Tool' 'ff_all.sh 없음'
  elif [[ -n $fb ]]; then dot ok IVI Ready "fastboot $(awk 'NR==1{print $1}' <<<"$fb")"
@@ -62,7 +73,7 @@ status(){
  elif [[ -z $CWC_TOOL ]]; then dot off CWC 'No Tool' 'flash_full_image.sh 없음'
  elif [[ -n $cwc_adb ]]; then dot ok CWC Ready "adb $cwc_adb (cwc-c)"
  elif grep -qiE '05c6:9008' <<<"$usb"; then dot ok CWC Ready 'USB QDL 05c6:9008 (EDL 모드)'
- elif ((c)); then dot warn CWC 'SSH Ready · ADB Failed' 'SSH 10.0.0.61 응답 · USB adb 없음'
+ elif ((c)); then dot warn CWC 'SSH Ready' 'SSH 10.0.0.61 응답 · SSH 방식으로 emmc 업데이트 가능 (nand는 USB)'
  else dot bad CWC Failed 'adb · QDL 장치 없음'; fi
  if [[ ! -x $T32_BIN/t32marm64 ]]; then dot off MCU 'No Tool' 't32marm64 없음'
  elif grep -qi ' 0897:' <<<"$usb"; then if pgrep -x t32marm >/dev/null; then dot ok MCU Ready 'Lauterbach USB · PowerView 실행 중'; else dot ok MCU Ready 'Lauterbach USB'; fi
@@ -96,28 +107,50 @@ run_flash(){
  heading "$name — v$VER  ${tool##*/} ssh"
  [[ -n $tool && -x $tool ]] || { err "$name 실행 파일이 없습니다: $AP_ROOT/$name"; return 1; }
  printf '  파일  %s\n  %s\n' "$(vtag "$tool")" "$note"
- ask '시작할까요? [y/N]' a || return 130
- [[ $a =~ ^[Yy]$ ]] || return 130
- ( cd "${tool%/*}" && "./${tool##*/}" ssh )
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
+ ensure_vlan || { AD_PREFLIGHT_FAILED=1; return 1; }
+ local dir=${tool%/*} dev cc t0 rc n=0
+ while :; do
+  dev=$(vlan_dev); cc=$(cc_of "$dev"); t0=$(date +%s)
+  cmd "( cd $dir && ./${tool##*/} ssh )"
+  ( cd "$dir" && "./${tool##*/}" ssh ); rc=$?
+  # flash_tool 은 실패해도 0 으로 끝날 수 있어 이번 실행 로그(flash_tool.log)의 완료 표시로 판단
+  if [[ -f $dir/flash_tool.log && $(stat -c %Y "$dir/flash_tool.log") -ge $t0 ]]; then
+   grep -q 'All Flashing Complete' "$dir/flash_tool.log" && return 0; (( rc )) || rc=1
+  fi
+  (( rc == 0 || rc == 130 )) && return $rc
+  [[ -n $cc && $(cc_of "$dev") == "$cc" ]] && return $rc   # OBD 링크가 그대로 → 진짜 실패 (rescue 확인으로)
+  retry_ok n || return $rc
+  hold 'AD (OBD 케이블 · VLAN 129 · 10.0.11.0 / 10.0.12.0)' ad_link
+  ensure_vlan || return 1
+  printf '%s  [!] flash_tool 을 처음부터 다시 실행합니다 (%d/%d) — 대상과 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
+ done
 }
+cc_of(){ cat "/sys/class/net/$1/carrier_changes" 2>/dev/null; }   # 링크가 끊겼다 붙으면 증가 · USB 랜이 빠지면 빈 값
+ad_link(){ case $(vlan_dev) in *.129|vlan129) probe 10.0.11.0 || probe 10.0.12.0;; *) return 1;; esac; }
 # AD(10.0.11.0 / 10.0.12.0)는 VLAN 129 로만 닿는다 — 경로가 VLAN 이 아니면 setup/vlan.sh 로 자동 설정
 vlan_dev(){ ip route get 10.0.11.0 2>/dev/null | grep -oP 'dev \K\S+'; }
+# link_speed <vlan 장치>: 아래 실제 랜(USB 랜) 의 협상 속도 Mb/s — AD 전송 속도 한계 확인용
+link_speed(){ local d=$1 l; for l in /sys/class/net/"$d"/lower_*; do [[ -e $l ]] && d=${l##*lower_}; done; cat "/sys/class/net/$d/speed" 2>/dev/null; }
 ensure_vlan(){
  local dev; dev=$(vlan_dev)
- case $dev in *.129|vlan129) printf '%s  [+] VLAN 129 OK (%s)%s\n' "$GREEN" "$dev" "$RESET"; return 0;; esac
+ case $dev in *.129|vlan129) printf '%s  [+] VLAN 129 OK (%s · 링크 %s Mb/s)%s\n' "$GREEN" "$dev" "$(link_speed "$dev" || echo '?')" "$RESET"; return 0;; esac
  printf '%s  [!] VLAN 129 없음 — 10.0.x 경로가 %s · 자동 설정%s\n' "$AMBER" "${dev:-없음}" "$RESET"
+ cmd "VLAN_AUTO=1 bash setup/vlan.sh"
  VLAN_AUTO=1 bash "$HERE/setup/vlan.sh" || { err 'VLAN 설정에 실패해 AD(10.0.11.0 · 10.0.12.0)에 접속할 수 없습니다.'; return 1; }
  dev=$(vlan_dev)
  case $dev in *.129|vlan129) printf '%s  [+] VLAN 129 OK (%s)%s\n' "$GREEN" "$dev" "$RESET";;
   *) err "VLAN을 설정했지만 10.0.x 경로가 ${dev:-없습니다} — OBD 케이블을 확인하세요."; return 1;; esac
 }
 run_ad(){
- local rc
- ensure_vlan || return 1
+ local rc AD_PREFLIGHT_FAILED=0  # run_flash marks VLAN failure so it does not open AD rescue.
  run_flash AD "$AD_TOOL" '대상  1 Main (10.0.11.0) · 2 Sub (10.0.12.0) — flash_tool에서 선택
   암호  SSH 비밀번호를 물으면 업데이트 가이드의 AD 비밀번호
   순서  AD Main + IVI 동시 → AD Sub + CWC 동시 (OBD 케이블 SSH)'
- rc=$?; ((rc == 0 || rc == 130)) && return $rc
+ rc=$?; ((rc == 0 || rc == 130 || AD_PREFLIGHT_FAILED)) && return $rc
  ad_rescue; return $rc
 }
 # 업데이트가 timeout 으로 시작되지 않으면 rescue 모드일 수 있음 → bootcount 확인 · reset (가이드)
@@ -128,11 +161,13 @@ ad_rescue(){
  ask '선택' c || return 0
  case $c in 1) ip=10.0.11.0;; 2) ip=10.0.12.0;; *) return 0;; esac
  printf '  SSH 비밀번호: 업데이트 가이드의 AD 비밀번호\n'
+ cmd "ssh root@$ip  (hostname · akit_info -im · bootcount show · build_ver)"
  ssh "${o[@]}" "root@$ip" 'echo "host       $(hostname)"; echo "boot mode  $(akit_info -im 2>/dev/null) (0 = Normal)"; echo "bootcount  $(bootcount show 2>&1)"; grep -i build_ver /etc/os-release' \
   || { err "SSH 접속에 실패했습니다: $ip — VLAN과 OBD 케이블을 확인하세요."; return 1; }
  printf '\n  rescue 모드(프롬프트에 [R] 표시)이거나 bootcount가 10이면 reset이 필요합니다.\n'
  ask 'bootcount reset을 실행할까요? [y/N]' a || return 0
  [[ $a =~ ^[Yy]$ ]] || return 0
+ cmd "ssh root@$ip 'bootcount reset && bootcount show'"
  ssh "${o[@]}" "root@$ip" 'bootcount reset && bootcount show' && printf '%s  [+] bootcount reset 완료 — 다시 업데이트하세요.%s\n' "$GREEN" "$RESET"
 }
 
@@ -142,6 +177,7 @@ run_sdv(){
  heading 'SDV Console — root@10.0.11.0'
  ensure_vlan || return 1
  printf '  SSH 비밀번호를 물으면 업데이트 가이드의 AD 비밀번호를 입력하세요.\n  sdv-console에서 나가면 SSH도 함께 종료됩니다.\n\n'
+ cmd 'ssh -t root@10.0.11.0 sdv-console'
  # -t: 대화형 콘솔에 터미널 할당 · 플래시 후 호스트 키가 바뀌어도 접속되도록 known_hosts 를 쓰지 않음
  ssh -t -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR root@10.0.11.0 \
   'command -v sdv-console >/dev/null || { echo "sdv-console 명령이 없습니다 (AD Main)"; exit 127; }; exec sdv-console'
@@ -171,6 +207,18 @@ wait_dev(){
   [[ $c == 1 ]] || return 1
  done
 }
+# ── 끊김 홀드: 단계가 실패했을 때 연결이 끊겼던 것이면 다시 연결될 때까지 기다렸다가 같은 단계를 다시 ──
+HOLD_MAX=${HOLD_MAX:-3}   # 같은 단계 자동 재시작 최대 횟수 (연결이 계속 흔들릴 때 무한 반복 방지)
+usb_sig(){ cat /sys/bus/usb/devices/*/{idVendor,devnum} 2>/dev/null | md5sum; }   # USB 장치가 빠지거나 다시 붙으면 바뀐다
+# hold <설명> <확인 명령...>: 연결이 돌아올 때까지 대기 (시간 제한 없음 — 앱의 Stop · Ctrl+C 로 중단)
+hold(){
+ local what=$1 t=0; shift
+ printf '%s  [!] HOLD — 연결 끊김: %s · 다시 연결되면 이 단계부터 자동으로 다시 시작합니다%s\n' "$AMBER" "$what" "$RESET"
+ until "$@" >/dev/null 2>&1; do sleep 2; t=$((t+2)); ((t % 30)) || printf '  [HOLD] 연결 대기 %d초 — %s\n' "$t" "$what"; done
+ printf '%s  [+] 다시 연결됨 — %s%s\n' "$GREEN" "$what" "$RESET"; sleep 3   # 연결 직후 안정화
+}
+# retry_ok <시도 횟수 변수명>: 한도 안이면 1 증가 후 성공
+retry_ok(){ local -n _n=$1; (( _n < HOLD_MAX )) || { err "연결이 ${HOLD_MAX}번 끊겨 중단합니다 — 케이블과 전원을 확인한 뒤 다시 시작하세요."; return 1; }; _n=$((_n+1)); }
 # adb_pick <IVI|CWC>: hostname 으로 장치를 골라 ANDROID_SERIAL 로 (CWC = cwc-c, 나머지는 IVI). 하나가 아니면 실패
 adb_pick(){
  local a h ids=()
@@ -193,7 +241,8 @@ qdl_port(){
 }
 fb_any(){ [[ -n $(timeout 3 fastboot devices 2>/dev/null) ]]; }
 need(){ local x; for x; do command -v "$x" >/dev/null || { err "$x 명령이 없습니다 — sudo apt install adb fastboot usbutils"; return 1; }; done; }
-stp(){ printf '\n  === [Step %s] %s ===\n' "$1" "$2"; }
+stp(){ printf '\n  === [Step %s] %s ===\n' "$1" "$2"; }   # "i/N" 이면 GUI 가 전체 진행률을 계산
+cmd(){ printf '  [CMD] %s\n' "$*"; }   # 실행 직전 명령을 남긴다 — GUI 가 실시간 명령으로 표시
 
 # IVI (가이드: images 폴더) — adb devices → adb root · reboot bootloader → fastboot devices → ./ff_all.sh
 run_ivi(){
@@ -202,64 +251,203 @@ run_ivi(){
  [[ -n $IVI_SCRIPT && -f $IVI_SCRIPT ]] || { err "IVI ff_all.sh가 없습니다: $AP_ROOT/IVI"; return 1; }
  need adb fastboot || return 1
  printf '  파일  %s\n  순서  adb 확인 → 부트로더 전환(화면이 꺼짐) → fastboot 확인 → ff_all.sh\n' "$(vtag "$IVI_SCRIPT")"
- ask '시작할까요? [y/N]' a || return 130
- [[ $a =~ ^[Yy]$ ]] || return 130
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
  if fb_any; then
   printf '%s  [+] 이미 fastboot 모드 — 부트로더 전환을 건너뜁니다.%s\n' "$GREEN" "$RESET"
  else
-  stp 1 'adb 연결 확인'
+  stp 1/4 'adb 연결 확인'
   wait_dev 'IVI adb 장치 (USB)' 60 adb_pick IVI || return 1
-  stp 2 'adb root · reboot bootloader'
+  stp 2/4 'adb root · reboot bootloader'
+  cmd adb root
   adb root >/dev/null 2>&1 || printf '  [!] adb root에 실패했지만 그대로 진행합니다.\n'
+  cmd adb wait-for-device
   sleep 2; timeout 15 adb wait-for-device 2>/dev/null || true   # adb root 후 adbd 재시작
+  cmd adb reboot bootloader
   adb reboot bootloader || { err 'adb reboot bootloader에 실패했습니다.'; return 1; }
  fi
- stp 3 'fastboot 연결 확인'
+ stp 3/4 'fastboot 연결 확인'
  wait_dev 'IVI fastboot 장치' 90 fb_any || return 1
  mapfile -t fb < <(fastboot devices | awk '{print $1}')
  if ((${#fb[@]} == 1)); then export ANDROID_SERIAL=${fb[0]}
  elif [[ ! " ${fb[*]} " == *" ${ANDROID_SERIAL:-none} "* ]]; then err "fastboot 장치가 ${#fb[@]}개입니다 — IVI만 연결하세요."; return 1; fi
- stp 4 "ff_all.sh ($ANDROID_SERIAL)"
- ( cd "${IVI_SCRIPT%/*}" && bash "./${IVI_SCRIPT##*/}" ) || { err 'ff_all.sh 실행 중 오류가 났습니다. 로그를 확인하세요.'; return 1; }
+ local n=0 sig
+ while :; do
+  stp 4/4 "ff_all.sh ($ANDROID_SERIAL)"
+  # fastboot flash 줄 수 (GPT 루프 partition:$i 는 LUN 0..7 중 3 제외 7회) → 단계 진행바
+  printf '  [TOTAL] %s\n' "$(( $(grep -cE '^\s*fastboot flash ' "$IVI_SCRIPT") + $(grep -q 'partition:\$i' "$IVI_SCRIPT" && echo 6 || echo 0) ))"
+  cmd "( cd ${IVI_SCRIPT%/*} && bash ./${IVI_SCRIPT##*/} )"
+  sig=$(usb_sig)
+  # -x: ff_all.sh 안의 fastboot 명령을 +[CMD] 줄로 (비밀번호를 다루지 않는 스크립트라 그대로 남겨도 안전)
+  ( cd "${IVI_SCRIPT%/*}" && PS4='+[CMD] ' bash -x "./${IVI_SCRIPT##*/}" ) && break
+  (( $? == 130 )) && return 130   # Stop · Ctrl+C 는 끊김이 아님
+  fb_any && [[ $(usb_sig) == "$sig" ]] && { err 'ff_all.sh 실행 중 오류가 났습니다. 로그를 확인하세요.'; return 1; }   # 연결 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'IVI USB (fastboot · adb)' ivi_back
+  if ! fb_any; then cmd adb reboot bootloader; adb reboot bootloader >/dev/null 2>&1; wait_dev 'IVI fastboot 장치' 90 fb_any || return 1; fi
+  printf '%s  [!] ff_all.sh 를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
+ done
  printf '%s  [+] IVI 업데이트 완료%s\n' "$GREEN" "$RESET"
 }
 
+ivi_back(){ fb_any || adb_pick IVI; }
+cwc_back(){ qdl_port || adb_pick CWC; }
 # CWC (가이드: flash_image-mini 폴더) — adb → EDL(QDL) → sudo nand(/dev/ttyUSB) → 재부팅 2~3분 → ./flash_full_image.sh adb(emmc)
 run_cwc(){
- local mini=${CWC_TOOL%/*} nand port a
- heading "CWC — v$VER  nand + emmc"
+ local mini=${CWC_TOOL%/*} nand port a m
+ heading "CWC — v$VER"
  [[ -n $CWC_TOOL && -x $CWC_TOOL ]] || { err "CWC flash_full_image.sh가 없습니다: $AP_ROOT/CWC"; return 1; }
  nand=$(find "$mini" -type f -name flash_nand_only_linux.sh 2>/dev/null | head -1)
  [[ -n $nand ]] || { err "CWC nand 스크립트가 없습니다: $mini/flash_sa525m-nand-image-bsp"; return 1; }
+ printf '  파일  %s\n' "$(vtag "$CWC_TOOL")"
+ # 방식: USB(가이드 기본, nand 포함) · SSH(OBD 10.0.0.61, nand 제외 — flash_full_image.sh 의 SSH 모드)
+ item 1 'USB · adb → EDL → nand + emmc'; item 2 'SSH · 10.0.0.61 → emmc'; item 3 'SSH · flash_tool → nand + emmc'
+ ask '업데이트 방식' m || return 130
+ case $m in 1) ;; 2) cwc_ssh; return;; 3) cwc_ft; return;; *) return 130;; esac
  need adb || return 1
- printf '  파일  %s\n  순서  adb 확인 → EDL(QDL) 전환 → nand 업데이트(sudo) → 재부팅 대기(2~3분) → emmc 업데이트\n' "$(vtag "$CWC_TOOL")"
- ask '시작할까요? [y/N]' a || return 130
- [[ $a =~ ^[Yy]$ ]] || return 130
+ printf '  순서  adb 확인 → EDL(QDL) 전환 → nand 업데이트(sudo) → 재부팅 대기(2~3분) → emmc 업데이트\n'
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
  if qdl_port >/dev/null; then
   printf '%s  [+] 이미 EDL(QDL) 모드 — 전환을 건너뜁니다.%s\n' "$GREEN" "$RESET"
  else
-  stp 1 'adb 연결 확인'
+  stp 1/6 'adb 연결 확인'
   wait_dev 'CWC adb 장치 (USB · hostname cwc-c)' 60 adb_pick CWC || return 1
-  stp 2 'adb root · reboot -f edl'
+  stp 2/6 'adb root · reboot -f edl'
+  cmd adb root
   adb root >/dev/null 2>&1 || printf '  [!] adb root에 실패했지만 그대로 진행합니다.\n'
+  cmd adb wait-for-device
   sleep 2; timeout 15 adb wait-for-device 2>/dev/null || true
+  cmd adb shell reboot -f edl
   adb shell reboot -f edl >/dev/null 2>&1 || true   # 장치가 바로 끊겨 실패 코드가 나올 수 있음 — 아래 QDL 확인으로 판단
  fi
- stp 3 'QDL 모드 확인 (lsusb 05c6:9008)'
+ stp 3/6 'QDL 모드 확인 (lsusb 05c6:9008)'
  wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || return 1
  port=$(qdl_port)
- stp 4 "nand 업데이트 ($port)"
+ stp 4/6 "nand 업데이트 ($port)"
+ cmd sudo -v
  sudo -v || { err 'sudo 인증에 실패했습니다 — nand 업데이트에는 관리자 권한이 필요합니다.'; return 1; }
- ( cd "${nand%/*}" && sudo ./flash_nand_only_linux.sh "$port" ) || { err 'nand 업데이트에 실패했습니다.'; return 1; }
- stp 5 '재부팅 대기 (2~3분)'
+ printf '  [TOTAL] %s\n' "$(cat "${nand%/*}"/rawprogram_nand*.xml 2>/dev/null | grep -o 'filename="[^"]\+"' | wc -l)"   # nand 파일 수 → 단계 진행바
+ local n=0 sig
+ while :; do
+  cmd "( cd ${nand%/*} && sudo ./flash_nand_only_linux.sh $port )"
+  sig=$(usb_sig)
+  ( cd "${nand%/*}" && sudo ./flash_nand_only_linux.sh "$port" ) && break
+  (( $? == 130 )) && return 130
+  qdl_port >/dev/null && [[ $(usb_sig) == "$sig" ]] && { err 'nand 업데이트에 실패했습니다.'; return 1; }   # EDL 포트 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'CWC USB (EDL · adb)' cwc_back
+  if ! qdl_port >/dev/null; then   # 일반 부팅으로 돌아왔으면 EDL 로 다시 전환
+   cmd adb shell reboot -f edl; adb shell reboot -f edl >/dev/null 2>&1
+   wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || return 1
+  fi
+  port=$(qdl_port) || { err 'CWC EDL 포트를 찾지 못했습니다.'; return 1; }; sudo -v || { err 'sudo 인증에 실패했습니다 — nand 재시도를 중단합니다.'; return 1; }
+  printf '%s  [!] nand 업데이트를 다시 실행합니다 (%d/%d · %s)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$port" "$RESET"
+ done
+ stp 5/6 '재부팅 대기 (2~3분)'
  wait_dev 'CWC 재부팅 후 adb 장치' 300 adb_pick CWC || return 1
- stp 6 'emmc 업데이트 (flash_full_image.sh adb)'
- printf "  'Does the disk layout look correct?' 질문이 나오면 레이아웃을 확인하고 y를 입력하세요.\n"
- ( cd "$mini" && ./flash_full_image.sh adb ) || { err 'emmc 업데이트에 실패했습니다.'; return 1; }
+ stp 6/6 'emmc 업데이트 (flash_full_image.sh adb)'
+ printf "  'Does the disk layout look correct?' — 앱에서는 자동으로 y(기본값), 터미널에서는 Enter\n"
+ n=0
+ while :; do
+  cmd "( cd $mini && ./flash_full_image.sh adb )"
+  sig=$(usb_sig)
+  ( cd "$mini" && ./flash_full_image.sh adb ) && break
+  (( $? == 130 )) && return 130
+  adb_pick CWC && [[ $(usb_sig) == "$sig" ]] && { err 'emmc 업데이트에 실패했습니다.'; return 1; }   # adb 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'CWC USB (adb)' adb_pick CWC
+  printf '%s  [!] emmc 업데이트를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
+ done
  printf '%s  [+] CWC 업데이트 완료%s\n' "$GREEN" "$RESET"
 }
+# CWC SSH 모드 — USB 없이 OBD 케이블(10.0.0.61)로 emmc 만 (nand 는 USB 방식에서만)
+cwc_ssh(){
+ local a p2 mini=${CWC_TOOL%/*}
+ printf '  순서  SSH 연결 확인 → emmc 업데이트 (nand 제외)\n'
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
+ stp 1/2 'SSH 연결 확인 (10.0.0.61)'
+ wait_dev 'CWC SSH 10.0.0.61 (OBD 케이블)' 30 probe 10.0.0.61 || return 1
+ stp 2/2 'emmc 업데이트 (flash_full_image.sh · SSH)'
+ printf '  비밀번호는 업데이트 가이드의 CWC 비밀번호입니다. 재부팅 전·후 비밀번호가 다를 수 있습니다.\n'
+ printf "  'Does the disk layout look correct?' — 앱에서는 자동으로 y(기본값), 터미널에서는 Enter\n"
+ ask '재부팅 후 비밀번호 (재부팅 전과 같으면 Enter)' -s p2 || return 130; echo
+ cmd "( cd $mini && ./flash_full_image.sh '' )   # SSH 모드 — 재부팅 전 비밀번호는 스크립트가 묻는다"
+ # 인자가 있어야 SSH 모드: 빈 인자 → 재부팅 전 비밀번호를 getpass 로 묻고, 재부팅 후 비밀번호는 환경변수로 (명령줄·로그에 안 남게)
+ local n=0
+ until ( cd "$mini" && TARGET_PASSWORD_AFTER=$p2 ./flash_full_image.sh '' ); do
+  (( $? == 130 )) && return 130
+  probe 10.0.0.61 && { err 'emmc 업데이트(SSH)에 실패했습니다.'; return 1; }   # SSH 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61
+  printf '%s  [!] emmc 업데이트(SSH)를 다시 실행합니다 (%d/%d) — 재부팅 전 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
+ done
+ printf '%s  [+] CWC 업데이트 완료 (SSH · emmc)%s\n' "$GREEN" "$RESET"
+}
+# CWC SSH (flash_tool) — 같은 패키지의 flash_tool ssh --all: rescue 전환 후 emmc + NAND(nandwrite) 를 OBD 케이블로
+cwc_ft(){
+ local a t0 rc n=0 mini=${CWC_TOOL%/*} log
+ log=$mini/flash_tool.log
+ [[ -x $mini/flash_tool ]] || { err "CWC flash_tool이 없습니다: $mini"; return 1; }
+ printf '  순서  SSH 연결 확인 → rescue 전환 → emmc + nand 업데이트 (USB · sudo 불필요)\n'
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
+ stp 1/2 'SSH 연결 확인 (10.0.0.61)'
+ wait_dev 'CWC SSH 10.0.0.61 (OBD 케이블)' 30 probe 10.0.0.61 || return 1
+ stp 2/2 'nand + emmc 업데이트 (flash_tool ssh --all)'
+ printf '  비밀번호 1/2 · 2/2 는 업데이트 가이드의 CWC 비밀번호 (재부팅 전 · 후)\n'
+ while :; do
+  t0=$(date +%s)
+  cmd "( cd $mini && ./flash_tool ssh --all --yes )"
+  ( cd "$mini" && ./flash_tool ssh --all --yes ); rc=$?
+  (( rc == 130 )) && return 130   # Stop · Ctrl+C
+  # 로그를 새로 쓰지 않았다 = 옵션 미지원(구버전 flash_tool) · 실행 불가 → 재시도해도 같으니 바로 안내
+  if [[ ! -f $log ]] || (( $(stat -c %Y "$log" 2>/dev/null || echo 0) < t0 )); then
+   err "flash_tool 이 업데이트를 시작하지 못했습니다(rc=$rc) — 이 패키지가 'ssh --all' 을 지원하지 않을 수 있습니다. 1번(USB) 방식을 쓰세요."
+   return 1
+  fi
+  # flash_tool 은 실패해도 0 으로 끝날 수 있어 이번 실행 로그의 완료 표시(emmc · nand 둘 다)로 판단
+  if grep -q 'All Flashing Complete' "$log" && grep -q 'NAND Flashing Complete' "$log"; then
+   printf '%s  [+] CWC 업데이트 완료 (SSH · nand + emmc)%s\n' "$GREEN" "$RESET"; return 0
+  fi
+  probe 10.0.0.61 && { err "CWC 업데이트(flash_tool)에 실패했습니다 — 로그: $log"; return 1; }   # SSH 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61
+  printf '%s  [!] flash_tool 을 다시 실행합니다 (%d/%d) — 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
+ done
+}
 # AD · IVI · CWC 공통 메뉴 — 1 Start · 2 Version Change · 3 Path · 4 Exit
+# 프로세스 트리 전체 (자기 자신 포함, 위→아래)
+ptree(){ local c; echo "$1"; for c in $(pgrep -P "$1"); do ptree "$c"; done; }
+# 같은 장비는 하나만 — 새로 시작하면 진행 중이던 것(다른 창 · 닫힌 창 · 터미널)을 끝내고 시작한다.
+# 잠금은 자식(플래시 스크립트)이 끝날 때까지 유지
+dev_lock(){
+ local d=${XP2_LOCK_DIR:-$HOME/.cache/xp2console} old
+ mkdir -p "$d"
+ exec 9>"$d/$1.lock"
+ if ! flock -n 9; then
+  old=$(cat "$d/$1.pid" 2>/dev/null)
+  # pid 파일이 없거나 오래됐으면 잠금 파일을 연 xp2console 프로세스를 직접 찾는다
+  [[ $old =~ ^[0-9]+$ && -e /proc/$old ]] || old=$(for f in /proc/[0-9]*/fd/*; do [[ $(readlink "$f" 2>/dev/null) == "$d/$1.lock" ]] && f=${f#/proc/} && echo "${f%%/*}"; done | sort -un | while read -r p; do [[ $p != "$$" ]] && tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q 'bash .*xp2console' && echo "$p"; done | head -1)
+  if [[ $old =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$old/cmdline" 2>/dev/null | grep -q xp2console; then
+   printf '%s  [!] 진행 중이던 %s 업데이트(PID %s)를 종료하고 새로 시작합니다.%s\n' "$AMBER" "$1" "$old" "$RESET"
+   kill -TERM $(ptree "$old") 2>/dev/null   # 부모부터 — 다음 단계로 넘어가지 못하게
+  fi
+  flock -w 15 9 || { err "이전 $1 작업이 끝나지 않습니다 (sudo로 실행 중인 nand 기록일 수 있음) — 끝난 뒤 다시 시작하세요."; return 1; }
+ fi
+ echo $$ >"$d/$1.pid"
+}
 dev_start(){
+ dev_lock "$1" || return 1
  case $1 in
   AD) run_ad;;
   IVI) run_ivi;;
@@ -279,7 +467,7 @@ dev_get(){ case $1 in AD) echo "$AD_TOOL";; IVI) echo "$IVI_SCRIPT";; CWC) echo 
 # dev_use <장비> <파일>: 그 파일을 쓰고, 화면의 v 표시 · vtag 기준도 그 파일의 버전 폴더로
 dev_use(){
  case $1 in AD) AD_TOOL=$2;; IVI) IVI_SCRIPT=$2;; CWC) CWC_TOOL=$2;; esac
- VER=${2#"$AP_BASE"/}; VER=${VER%% Version/*}; AP_ROOT="$AP_BASE/$VER Version"
+ VER=${2#"$AP_BASE"/}; VER=${VER%%Version/*}; VER=${VER%[ _]}; AP_ROOT=$(vdir "$AP_BASE" "$VER")
 }
 # Version Change: PC 에 있는 버전 폴더를 바로 보여 주고(해당 장비 파일이 없는 버전은 표시만) 맨 아래 Path
 pick_version(){
@@ -287,7 +475,7 @@ pick_version(){
  mapfile -t vs < <(versions)
  screen "$dev  Version Change" "now v$VER"
  for v in "${vs[@]}"; do   # 없는 버전은 번호 없이 위에 — 버튼이 되지 않게
-  if [[ -n $(dev_find "$dev" "$AP_BASE/$v Version" | head -1) ]]; then ok+=("$v"); else printf '  %s%s — %s 없음%s\n' "$DIM" "$v" "$dev" "$RESET"; fi
+  if [[ -n $(dev_find "$dev" "$(vdir "$AP_BASE" "$v")" | head -1) ]]; then ok+=("$v"); else printf '  %s%s — %s 없음%s\n' "$DIM" "$v" "$dev" "$RESET"; fi
  done
  ((${#ok[@]} < ${#vs[@]})) && echo
  for i in "${!ok[@]}"; do item $((i+1)) "${ok[i]}"; done
@@ -312,6 +500,8 @@ dev_menu(){
  local dev=$1 c f
  # 최신 버전에 이 장비가 없으면 장비가 있는 가장 최신 버전으로
  [[ -n $(dev_get "$dev") ]] || { f=$(dev_find "$dev" "$AP_BASE" | tail -1); [[ -n $f ]] && dev_use "$dev" "$f"; }
+ # GUI 에서 버전 선택 · Start 확인을 이미 했으면 메뉴 없이 바로 시작
+ [[ ${XP2_UPDATE_CONFIRMED:-} == 1 ]] && { dev_start "$dev"; return; }
  while :; do
   screen "$dev" "v$VER"
   item 1 'Start'; item 2 'Version Change'; item 3 'Exit'
@@ -335,7 +525,7 @@ main(){
   item 2 'IVI' 'adb · fastboot · ff_all.sh' "$(ok "$IVI_SCRIPT")"
   item 3 'CWC' 'adb · EDL nand · emmc' "$(ok "$CWC_TOOL")"
   sect 'DEBUG & 진단'
-  item 4 'MCU' 'RH RR LH XVC CWC' "$(ok "$T32_BIN/t32marm")"
+  item 4 'MCU' 'RH RR LH XVC CWC' "$(ok "$T32_BIN/t32marm64")"
   item 5 'Version Check' 'vcheck · SW 버전 · LBM'
   item 6 'PING XP2' '제어기 9종 연결 확인'
   sect '환경'

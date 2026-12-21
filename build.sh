@@ -3,10 +3,13 @@
 # Linux 전용 '.run' (Windows .exe 아님 — 사용자 확인 2026-12-16). 다른 PC 에는 이 파일 하나만 복사해 실행
 set -eu
 cd "$(dirname "$(readlink -f "$0")")"
-chmod +x xp2console tools/* setup/*.sh lib/*.sh
+chmod +x xp2console tools/* setup/*.sh lib/*.sh lib/shim/*
 for f in xp2console tools/*.sh setup/*.sh lib/*.sh; do bash -n "$f"; done
-bash tests/selftest.sh && python3 tests/test_progress.py
-python3 -m py_compile tools/vcheck gui/xp2gui.py gui/progress.py && rm -rf tools/__pycache__ gui/__pycache__
+bash tests/selftest.sh          # 한 줄에 && 로 묶으면 set -e 가 앞 명령 실패를 무시한다 — 줄을 나눈다
+python3 tests/test_progress.py
+if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then python3 tests/test_gui_safety.py; fi   # GTK 가 필요한 GUI 검사
+python3 -m py_compile tools/vcheck gui/xp2gui.py gui/progress.py
+rm -rf tools/__pycache__ gui/__pycache__
 mkdir -p dist
 OUT=dist/start_update
 ID=$(tar c xp2console lib tools setup gui assets | sha1sum | cut -c1-12)

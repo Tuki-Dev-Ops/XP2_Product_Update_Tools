@@ -38,7 +38,7 @@ gui_deps(){ python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_
 deps(){
  local miss="" p
  gui_deps || miss="python3-gi gir1.2-gtk-3.0 gir1.2-vte-2.91 librsvg2-common"
- for p in script:util-linux adb:adb fastboot:fastboot lsusb:usbutils sshpass:sshpass ip:iproute2 udevadm:udev zenity:zenity; do
+ for p in script:util-linux adb:adb fastboot:fastboot lsusb:usbutils sshpass:sshpass pigz:pigz ip:iproute2 udevadm:udev zenity:zenity; do
   command -v "${p%%:*}" >/dev/null || miss="$miss ${p#*:}"
  done
  [ -z "$miss" ] && return 0
