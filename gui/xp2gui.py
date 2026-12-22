@@ -43,12 +43,13 @@ CONSOLE = {"sdv"}  # 대화형 콘솔 작업
 MIRROR = {"vcheck", "ping"}  # 결과 화면(표 · 색)을 터미널 그대로 보여 줄 도구
 # Lucide 아이콘 (assets/icons, ISC)
 ICONS = {"AD": "car-front", "IVI": "monitor", "CWC": "radio-tower", "MCU": "cpu",
-         "vcheck": "badge-check", "ping": "activity", "sdv": "terminal", "vlan": "network"}
+         "vcheck": "badge-check", "ping": "activity", "sdv": "terminal", "vlan": "network", "nav": "navigation"}
 # 사이드바 메뉴 — 설명 없이 이름만
-# 도구 → 필요한 연결 (status-kv 키). Ping 은 진단 도구라 막지 않는다
-GATE = {"vcheck": "NET"}
+# 도구 → 필요한 연결 (status-kv 키): 유선 랜(NET) · AD Main SSH(SDV)
+GATE = {"vcheck": "NET", "ping": "NET", "vlan": "NET", "sdv": "SDV", "nav": "NAV"}
 MENU = [
     ("TOOLS", [("vcheck", "Version Check"), ("ping", "Ping"), ("sdv", "SDV Console")]),
+    ("APP", [("nav", "Nav")]),
     ("SETUP", [("vlan", "VLAN 129")]),
 ]
 
@@ -995,7 +996,16 @@ class App(Gtk.Window):
         self.dock_rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=160,
                                      halign=Gtk.Align.END, valign=Gtk.Align.END, margin=14)
         self.dock_rev.add(self.dock)
+        # 페이드로 숨긴 패널도 자리를 차지해 아래 버튼(입력 바 선택지 등) 클릭을 가로챈다 — 다 숨으면 위젯 자체를 감춘다
+        self.dock_rev.set_no_show_all(True)
+        self.dock_rev.connect("notify::child-revealed", lambda r, _p: r.get_child_revealed() or r.get_reveal_child() or r.hide())
         return self.dock_rev
+
+    def show_dock(self, show):
+        if show and not self.dock_rev.get_visible():
+            self.dock.show_all()  # no_show_all 이라 창의 show_all 에서 빠졌던 안쪽까지
+            self.dock_rev.show()
+        self.dock_rev.set_reveal_child(show)
 
     def dock_row(self, job):
         box = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3), "dockrow")
@@ -1062,7 +1072,7 @@ class App(Gtk.Window):
         self.dock_head.set_text(f"// LIVE  {running}개 진행 중" + (f" · {len(jobs) - running}개 끝남" if len(jobs) > running else ""))
         page = self.nb.get_nth_page(self.nb.get_current_page())
         typing = isinstance(page, Job) and page.inbar.get_visible()  # 입력 바(비밀번호 등)를 가리지 않게
-        self.dock_rev.set_reveal_child(bool(jobs) and not typing)
+        self.show_dock(bool(jobs) and not typing)
 
     def device_view(self, key, dot, st, hint):
         self.devviews.setdefault(key, []).append((dot, st, hint))
@@ -1265,16 +1275,16 @@ class App(Gtk.Window):
     def refresh_status(self, force=False):
         if self.closing:
             return False
-        busy = any(j.running for j in self.jobs())
+        busy = usb_busy(self.jobs())
         if not force and busy:
-            return True  # 주기 점검은 작업 중엔 쉼
+            return True  # 주기 점검은 IVI 플래시 중엔 쉼 (USB 이벤트 때는 가벼운 점검)
         if self.scanning:
             self.pending = True  # 점검 중에 온 이벤트는 끝난 뒤 한 번 더
             return True
         self.scanning = True
         self.scanbar.pulse_mode()
         self.scanrev.set_reveal_child(True)
-        # 작업 중엔 adb·fastboot 가 플래시와 USB 를 다툴 수 있어 가벼운 점검(LIGHT: AD·MCU 만)
+        # IVI 플래시 중엔 fastboot 점검이 USB 를 다툴 수 있어 가벼운 점검(LIGHT: IVI 줄 생략)
         launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
         if busy:
             launcher.setenv("LIGHT", "1", True)
@@ -1374,16 +1384,9 @@ class App(Gtk.Window):
             if target_version not in versions:
                 self.alert("업데이트 버전 확인", f"{device_name(title)}의 대상 버전이 없거나 해당 버전 패키지를 찾을 수 없습니다.\n버전을 다시 선택한 뒤 시작하세요.")
                 return
-        # 가이드: AD Main + IVI, AD Sub + CWC 는 동시에. 같은 장비 두 번 · IVI + CWC(둘 다 adb)만 확인
         # 같은 장비 · 도구는 하나만: 새로 시작하면 진행 중이던 것은 종료 (장비는 아래 확인 창에 함께 표시)
         existing = next((job for job in self.jobs() if job.name == title and job.running), None)
-        busy = {j.name for j in self.jobs() if j.running}
-        if title in ("IVI", "CWC") and busy & {"IVI", "CWC"}:
-            msg = "IVI와 CWC는 둘 다 adb를 사용합니다. 가이드 순서는 AD Main + IVI → AD Sub + CWC입니다."
-        else:
-            msg = None
-        if msg and not self.confirm("동시 실행 확인", msg + "\n그래도 시작할까요?"):
-            return
+        # 다른 장비는 동시에 실행: adb 는 장비마다 ANDROID_SERIAL(hostname 으로 고름) · Nav 는 -s 로 구분, 잠금도 장비별
         if title in self.target_versions and not self.confirm_update(title, target_version, replacing=bool(existing)):
             return
         if existing:
@@ -1488,6 +1491,10 @@ class App(Gtk.Window):
             job.redact_log()
             job.running = False
         return False
+
+
+def usb_busy(jobs):
+    return any(j.running and j.name == "IVI" for j in jobs)  # fastboot 점검만 IVI 플래시와 USB 를 다툰다
 
 
 def blocked(state):

@@ -40,17 +40,25 @@ dot(){
 }
 probe(){ timeout 1 bash -c "</dev/tcp/$1/22" 2>/dev/null; }   # flash_tool 이 붙는 ssh 포트
 # obd_lan: 링크(carrier)가 올라온 유선 랜 이름 — 차량 OBD 케이블이 꽂혔는지 (와이파이 제외)
+# t32_seen: 이번 부팅에서 Lauterbach 가 마지막으로 잡힌 시각 · USB 포트 (커널 로그) — 'HH:MM · 포트 4-2'
+t32_seen(){ journalctl -k -b -q --no-pager -o short -g 'idVendor=0897' 2>/dev/null | tail -1 | sed -nE 's/^\S+ +\S+ +([0-9]{2}:[0-9]{2}).* usb ([0-9.-]+): .*/\1 · 포트 \2/p'; }
+# Nav: IVI GVM 의 네트워크 adb 로 내비 apk 설치
+NAV_IP=10.0.14.0:5555
+NAV_APK=${NAV_APK:-navi42-*.apk}   # 예: navi42-real-release-3.3.2-rc18.apk — 버전이 바뀌어도 찾고, 여러 개면 최근 파일부터
+nav_up(){ timeout 1 bash -c "</dev/tcp/${NAV_IP%:*}/${NAV_IP#*:}" 2>/dev/null; }
+nav_apks(){ find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 -type f -iname "$NAV_APK" -not -path '*/.*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2- | head -9; }
 obd_lan(){ local n; for n in /sys/class/net/en*; do [[ $(cat "$n/carrier" 2>/dev/null) == 1 ]] && { echo "${n##*/}"; return 0; }; done; return 1; }
 
 # 장비별 연결 인식 → 업데이트 준비 여부 (읽기 전용 점검만)
 status(){
- local usb fb m=0 s=0 c=0 pm ps pc a h l ivi_adb= cwc_adb=
- probe 10.0.11.0 & pm=$!; probe 10.0.12.0 & ps=$!; probe 10.0.0.61 & pc=$!
+ local usb fb m=0 s=0 c=0 nv=0 pm ps pc pn a h l ivi_adb= cwc_adb=
+ probe 10.0.11.0 & pm=$!; probe 10.0.12.0 & ps=$!; probe 10.0.0.61 & pc=$!; nav_up & pn=$!
  usb=$(lsusb 2>/dev/null)
  [[ -z ${LIGHT:-} ]] && fb=$(timeout 2 fastboot devices 2>/dev/null)
- wait $pm && m=1; wait $ps && s=1; wait $pc && c=1
- # LIGHT=1(작업 중 실시간 갱신): adb·fastboot 는 플래시와 USB 를 다툴 수 있어 건너뛰고 IVI·CWC 줄은 내보내지 않는다
- [[ -z ${LIGHT:-} ]] && for a in $(timeout 2 adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1}'); do   # IVI·CWC 둘 다 adb — hostname 으로 구분
+ wait $pm && m=1; wait $ps && s=1; wait $pc && c=1; wait $pn && nv=1
+ # LIGHT=1(IVI 플래시 중): fastboot devices 가 플래시와 USB 를 다툴 수 있어 건너뛰고 IVI 줄은 내보내지 않는다 (직전 상태 유지)
+ # adb devices 는 adb 서버에 묻기만 해서 플래시를 건드리지 않는다 — CWC 는 IVI 업데이트 중에도 계속 인식
+ for a in $(timeout 2 adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/{print $1}'); do   # IVI·CWC 둘 다 adb — hostname 으로 구분
   h=$(timeout 2 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r')
   if [[ $h == *cwc-c* ]]; then cwc_adb=$a; else ivi_adb=$a; fi
  done
@@ -64,20 +72,22 @@ status(){
  if ((m || s || c)); then dot ok NET Vehicle '차량 응답 있음'
  elif l=$(obd_lan); then dot warn NET 'LAN only' "유선 랜 $l 링크만 있음 · 차량 응답 없음 (IG · VLAN 확인)"
  else dot bad NET 'No LAN' '차량 유선(OBD) 랜이 연결되어 있지 않습니다'; fi
+ # SDV: SDV Console 은 AD Main 에 SSH 로 붙는다
+ if ((nv)); then dot ok NAV Ready "IVI adb $NAV_IP 응답"; else dot bad NAV Failed "IVI adb $NAV_IP 응답 없음 (OBD · IVI 부팅 확인)"; fi
+ if ((m)); then dot ok SDV Ready 'AD Main 10.0.11.0 SSH 응답'; else dot bad SDV Failed 'AD Main 10.0.11.0 SSH 응답 없음'; fi
  if [[ -n ${LIGHT:-} ]]; then :
  elif [[ -z $IVI_SCRIPT ]]; then dot off IVI 'No Tool' 'ff_all.sh 없음'
  elif [[ -n $fb ]]; then dot ok IVI Ready "fastboot $(awk 'NR==1{print $1}' <<<"$fb")"
  elif [[ -n $ivi_adb ]]; then dot ok IVI Ready "adb $ivi_adb · 시작 시 부트로더 전환"
  else dot bad IVI Failed 'adb · fastboot 장치 없음'; fi
- if [[ -n ${LIGHT:-} ]]; then :
- elif [[ -z $CWC_TOOL ]]; then dot off CWC 'No Tool' 'flash_full_image.sh 없음'
+ if [[ -z $CWC_TOOL ]]; then dot off CWC 'No Tool' 'flash_full_image.sh 없음'
  elif [[ -n $cwc_adb ]]; then dot ok CWC Ready "adb $cwc_adb (cwc-c)"
  elif grep -qiE '05c6:9008' <<<"$usb"; then dot ok CWC Ready 'USB QDL 05c6:9008 (EDL 모드)'
- elif ((c)); then dot warn CWC 'SSH Ready' 'SSH 10.0.0.61 응답 · SSH 방식으로 emmc 업데이트 가능 (nand는 USB)'
+ elif ((c)); then dot warn CWC 'SSH Ready' 'SSH 10.0.0.61 응답 · 시작하면 SSH emmc 자동 (nand는 USB)'
  else dot bad CWC Failed 'adb · QDL 장치 없음'; fi
  if [[ ! -x $T32_BIN/t32marm64 ]]; then dot off MCU 'No Tool' 't32marm64 없음'
  elif grep -qi ' 0897:' <<<"$usb"; then if pgrep -x t32marm >/dev/null; then dot ok MCU Ready 'Lauterbach USB · PowerView 실행 중'; else dot ok MCU Ready 'Lauterbach USB'; fi
- else dot bad MCU Failed 'Lauterbach USB 없음'; fi
+ else l=$(t32_seen); dot bad MCU Failed "Lauterbach USB 없음 — 디버거 전원 · USB 케이블 확인${l:+ (마지막 인식 $l)}"; fi
 }
 
 header(){
@@ -171,6 +181,50 @@ ad_rescue(){
  ssh "${o[@]}" "root@$ip" 'bootcount reset && bootcount show' && printf '%s  [+] bootcount reset 완료 — 다시 업데이트하세요.%s\n' "$GREEN" "$RESET"
 }
 
+# Nav — IVI GVM(10.0.14.0) 에 네트워크 adb 로 붙어 내비 apk 설치 (adb connect → adb install -r)
+run_nav(){
+ local apks=() apk a i n=0 rc=0 f
+ heading "Nav — 내비게이션 업데이트 (IVI adb $NAV_IP)"
+ need adb || return 1
+ mapfile -t apks < <(nav_apks)
+ ((${#apks[@]})) || { err "내비 apk를 찾지 못했습니다 — ~/Documents · ~/Downloads · ~/Desktop 에서 '$NAV_APK'"; return 1; }
+ if ((${#apks[@]} == 1)); then apk=${apks[0]}
+ else
+  for i in "${!apks[@]}"; do item $((i + 1)) "${apks[i]##*/}" "${apks[i]%/*}"; done   # 최근 파일 순
+  ask 'apk 선택' a || return 130
+  [[ $a =~ ^[1-9]$ && -n ${apks[a-1]:-} ]] || return 130
+  apk=${apks[a-1]}
+ fi
+ printf '  파일  %s\n  순서  VLAN 129 확인 → adb connect %s → adb install -r\n' "$apk" "$NAV_IP"
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask "이 apk를 설치할까요? [y/N]" a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
+ stp 1/3 'VLAN 129 확인'
+ ensure_vlan || return 1
+ stp 2/3 "adb connect $NAV_IP"
+ wait_dev "IVI adb $NAV_IP (OBD 케이블 · IVI 부팅)" 30 nav_up || return 1
+ cmd "adb connect $NAV_IP"
+ timeout 15 adb connect "$NAV_IP" 2>&1 | sed 's/^/  /'
+ [[ $(timeout 5 adb -s "$NAV_IP" get-state 2>/dev/null) == device ]] || {
+  err "adb 연결에 실패했습니다: $NAV_IP — IVI 화면의 USB 디버깅 허용 팝업을 확인하세요."; adb disconnect "$NAV_IP" >/dev/null 2>&1; return 1; }
+ stp 3/3 "adb install -r ${apk##*/}"
+ f=$(mktemp)
+ while :; do
+  cmd "adb -s $NAV_IP install -r '$apk'"   # -r: 이미 설치된 내비를 데이터 유지한 채 교체
+  adb -s "$NAV_IP" install -r "$apk" 2>&1 | tee "$f" | sed 's/^/  /'; rc=${PIPESTATUS[0]}
+  ((rc == 130)) && break
+  grep -q '^Success' "$f" && { rc=0; printf '%s  [+] Nav 설치 완료 (%s)%s\n' "$GREEN" "${apk##*/}" "$RESET"; break; }
+  nav_up && { err "apk 설치에 실패했습니다: $(grep -m1 -oE 'INSTALL_[A-Z_]+|Failure.*' "$f")"; rc=1; break; }   # 연결 그대로 → 진짜 실패
+  retry_ok n || { rc=1; break; }
+  hold "IVI adb $NAV_IP (OBD 케이블)" nav_up
+  timeout 15 adb connect "$NAV_IP" >/dev/null 2>&1
+ done
+ rm -f "$f"
+ adb disconnect "$NAV_IP" >/dev/null 2>&1   # 남겨 두면 다른 adb 작업이 네트워크 장치를 함께 본다
+ return $rc
+}
+
 # SDV Console — AD Main(10.0.11.0)에 SSH 접속 후 sdv-console 실행 (대화형, 끝내면 메뉴로)
 run_sdv(){
  local rc
@@ -222,7 +276,7 @@ retry_ok(){ local -n _n=$1; (( _n < HOLD_MAX )) || { err "연결이 ${HOLD_MAX}�
 # adb_pick <IVI|CWC>: hostname 으로 장치를 골라 ANDROID_SERIAL 로 (CWC = cwc-c, 나머지는 IVI). 하나가 아니면 실패
 adb_pick(){
  local a h ids=()
- for a in $(timeout 3 adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1}'); do
+ for a in $(timeout 3 adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/{print $1}'); do
   h=$(timeout 3 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r')
   if [[ $1 == CWC ]]; then [[ $h == *cwc-c* ]] && ids+=("$a"); else [[ $h == *cwc-c* ]] || ids+=("$a"); fi
  done
@@ -294,6 +348,10 @@ run_ivi(){
 
 ivi_back(){ fb_any || adb_pick IVI; }
 cwc_back(){ qdl_port || adb_pick CWC; }
+# qdl_settle: EDL 포트가 6초 동안 그대로일 때까지 — 성공한 nand 는 EDL 후 6~11초에 시작했고, 5초 · 22초 · 41초는 Sahara 실패
+qdl_settle(){ local p s i; for i in 1 2 3 4 5 6 7 8 9 10; do p=$(qdl_port) && s=$(usb_sig) && sleep 6 && [[ $(qdl_port) == "$p" && $(usb_sig) == "$s" ]] && return 0; sleep 1; done; return 1; }
+# nand_ok <로그>: fh_loader 가 끝까지 성공 — 스크립트 종료 코드는 마지막 --reset 것이라 믿을 수 없다
+nand_ok(){ grep -q 'All Finished Successfully' "$1" && ! grep -qE 'Sahara protocol error|\{ERROR' "$1"; }
 # CWC (가이드: flash_image-mini 폴더) — adb → EDL(QDL) → sudo nand(/dev/ttyUSB) → 재부팅 2~3분 → ./flash_full_image.sh adb(emmc)
 run_cwc(){
  local mini=${CWC_TOOL%/*} nand port a m
@@ -303,8 +361,14 @@ run_cwc(){
  [[ -n $nand ]] || { err "CWC nand 스크립트가 없습니다: $mini/flash_sa525m-nand-image-bsp"; return 1; }
  printf '  파일  %s\n' "$(vtag "$CWC_TOOL")"
  # 방식: USB(가이드 기본, nand 포함) · SSH(OBD 10.0.0.61, nand 제외 — flash_full_image.sh 의 SSH 모드)
- item 1 'USB · adb → EDL → nand + emmc'; item 2 'SSH · 10.0.0.61 → emmc'; item 3 'SSH · flash_tool → nand + emmc'
- ask '업데이트 방식' m || return 130
+ m=${CWC_MODE:-}   # 1 USB · 2 SSH emmc · 3 SSH flash_tool — 비우면 연결 상태로 판단
+ if [[ -z $m ]] && ! qdl_port >/dev/null && ! adb_pick CWC && probe 10.0.0.61; then
+  m=2; printf '%s  [+] USB(adb · EDL) 없음 · SSH 10.0.0.61 응답 → SSH emmc 업데이트로 자동 진행 (nand 는 USB 필요)%s\n' "$GREEN" "$RESET"
+ fi
+ if [[ -z $m ]]; then
+  item 1 'USB · adb → EDL → nand + emmc'; item 2 'SSH · 10.0.0.61 → emmc'; item 3 'SSH · flash_tool → nand + emmc'
+  ask '업데이트 방식' m || return 130
+ fi
  case $m in 1) ;; 2) cwc_ssh; return;; 3) cwc_ft; return;; *) return 130;; esac
  need adb || return 1
  printf '  순서  adb 확인 → EDL(QDL) 전환 → nand 업데이트(sudo) → 재부팅 대기(2~3분) → emmc 업데이트\n'
@@ -312,6 +376,9 @@ run_cwc(){
   ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
   [[ $a =~ ^[Yy]$ ]] || return 130
  fi
+ # sudo 는 EDL 전환 전에: EDL 뒤에 물으면 입력하는 동안 시작이 늦어져 Sahara 가 실패한다
+ cmd sudo -v
+ sudo -v || { err 'sudo 인증에 실패했습니다 — nand 업데이트에는 관리자 권한이 필요합니다.'; return 1; }
  if qdl_port >/dev/null; then
   printf '%s  [+] 이미 EDL(QDL) 모드 — 전환을 건너뜁니다.%s\n' "$GREEN" "$RESET"
  else
@@ -329,25 +396,34 @@ run_cwc(){
  wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || return 1
  port=$(qdl_port)
  stp 4/6 "nand 업데이트 ($port)"
- cmd sudo -v
- sudo -v || { err 'sudo 인증에 실패했습니다 — nand 업데이트에는 관리자 권한이 필요합니다.'; return 1; }
  printf '  [TOTAL] %s\n' "$(cat "${nand%/*}"/rawprogram_nand*.xml 2>/dev/null | grep -o 'filename="[^"]\+"' | wc -l)"   # nand 파일 수 → 단계 진행바
- local n=0 sig
+ local n=0 sig rc f; f=$(mktemp)
  while :; do
+  printf '  EDL 포트 안정 대기 (6초)\n'
+  qdl_settle || { err 'CWC EDL 포트가 계속 끊깁니다 — USB 케이블을 PC에 직접(허브 없이) 연결하세요.'; rm -f "$f"; return 1; }
+  port=$(qdl_port)
+  sudo -n true 2>/dev/null || { cmd sudo -v; sudo -v || { err 'sudo 인증에 실패했습니다.'; rm -f "$f"; return 1; }; }
   cmd "( cd ${nand%/*} && sudo ./flash_nand_only_linux.sh $port )"
   sig=$(usb_sig)
-  ( cd "${nand%/*}" && sudo ./flash_nand_only_linux.sh "$port" ) && break
-  (( $? == 130 )) && return 130
-  qdl_port >/dev/null && [[ $(usb_sig) == "$sig" ]] && { err 'nand 업데이트에 실패했습니다.'; return 1; }   # EDL 포트 그대로 → 진짜 실패
-  retry_ok n || return 1
+  # </dev/null: 실패한 fh_loader 가 'Press any key to exit' 에서 멈추지 않게
+  ( cd "${nand%/*}" && sudo -n ./flash_nand_only_linux.sh "$port" </dev/null ) 2>&1 | tee "$f"; rc=${PIPESTATUS[0]}
+  ((rc == 130)) && { rm -f "$f"; return 130; }
+  nand_ok "$f" && break
+  if grep -q 'Sahara protocol error' "$f"; then   # 프로그래머 업로드 전 단계 — nand 는 안 건드렸고, QSaharaServer 가 리셋해 EDL 이 다시 잡힌다
+   printf '%s  [!] Sahara 연결 실패 (nand 기록 전) — EDL 이 다시 잡히면 자동으로 재시도합니다.%s\n' "$AMBER" "$RESET"
+  elif qdl_port >/dev/null && [[ $(usb_sig) == "$sig" ]]; then   # EDL 포트 그대로 → 진짜 실패
+   err "nand 업데이트에 실패했습니다: $(grep -m1 -oE '\{ERROR[^}]*' "$f" | cut -c2-120) — ${nand%/*}/port_trace.txt"; rm -f "$f"; return 1
+  fi
+  retry_ok n || { err 'nand 재시도가 모두 실패했습니다 — CWC 전원을 껐다 켠 뒤(IG OFF → ON) 다시 시작하세요.'; rm -f "$f"; return 1; }
+  sleep 3   # 리셋 후 USB 재열거
   hold 'CWC USB (EDL · adb)' cwc_back
   if ! qdl_port >/dev/null; then   # 일반 부팅으로 돌아왔으면 EDL 로 다시 전환
    cmd adb shell reboot -f edl; adb shell reboot -f edl >/dev/null 2>&1
-   wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || return 1
+   wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || { rm -f "$f"; return 1; }
   fi
-  port=$(qdl_port) || { err 'CWC EDL 포트를 찾지 못했습니다.'; return 1; }; sudo -v || { err 'sudo 인증에 실패했습니다 — nand 재시도를 중단합니다.'; return 1; }
-  printf '%s  [!] nand 업데이트를 다시 실행합니다 (%d/%d · %s)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$port" "$RESET"
+  printf '%s  [!] nand 업데이트를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
+ rm -f "$f"
  stp 5/6 '재부팅 대기 (2~3분)'
  wait_dev 'CWC 재부팅 후 adb 장치' 300 adb_pick CWC || return 1
  stp 6/6 'emmc 업데이트 (flash_full_image.sh adb)'
@@ -531,9 +607,10 @@ main(){
   sect '환경'
   item 7 'VLAN 129' 'Netplan · 10.0.128.10/24'
   item 8 'SDV Console' 'ssh root@10.0.11.0 → sdv-console'
+  item 9 'Nav' "adb $NAV_IP → 내비 apk 설치"
   item r '새로고침' '상태 다시 읽기'
   item 0 '종료' ''
-  ask '번호 [0-8]' c || exit 0
+  ask '번호 [0-9]' c || exit 0
   case $c in
    1) dev_menu AD;;
    2) dev_menu IVI;;
@@ -543,6 +620,7 @@ main(){
    6) bash "$HERE/tools/ping_xp2.sh"; pause;;
    7) bash "$HERE/setup/vlan.sh"; pause;;
    8) run_sdv; pause;;
+   9) run_nav; pause;;
    0|q) exit 0;;
    r|'') resolve;;
    *) err "없는 번호입니다: $c"; sleep 1;;
@@ -560,6 +638,7 @@ XP2 Console v$APP_VER — AD · IVI · CWC · MCU · 진단 · 설정
   mcu                    MCU 업데이트 (RH · RR · LH · XVC · CWC)
   ad | ivi | cwc         플래시 (AD Main/Sub · IVI · CWC)
   vlan                   VLAN 129 설정
+  nav                    내비 apk 설치 (adb $NAV_IP · NAV_APK 패턴)
   gui                    데스크톱 앱 창
   status                 장비 연결 상태 · 실행 파일 경로
   versions               AP 버전 폴더 목록
@@ -584,6 +663,7 @@ case "${1:-}" in
  cwc) dev_menu CWC; exit;;
  vlan) exec bash "$HERE/setup/vlan.sh";;
  sdv) run_sdv; exit;;
+ nav) run_nav; exit;;
  gui) [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || { err '화면(DISPLAY)이 없어 GUI를 열 수 없습니다 — 인자 없이 실행하면 터미널 메뉴가 열립니다.'; exit 1; }
      exec python3 "$HERE/gui/xp2gui.py";;
  -v|--version) echo "xp2console $APP_VER"; exit 0;;

@@ -19,6 +19,22 @@ grep -q 'CWC/mini.v0.7.1.1-002/flash_image-mini/flash_full_image.sh' <<<"$vc" ||
 # Version Change → Path(3번 = 버전 2개 다음) → 2번 패키지(0.10.0.2) → Start → n
 pc=$(printf '2\n3\n2\n1\nn\n' | BI_INLINE=1 "$X" cwc 2>&1) && { echo "FAIL Stop 은 exit 130"; exit 1; } || [[ $? == 130 ]]
 grep -q 'CWC/mini.v0.10.0.2-002/flash_image-mini/flash_full_image.sh' <<<"$pc" || { echo "FAIL Path 선택"; exit 1; }
+# CWC_MODE=2: 방식 메뉴 없이 SSH emmc 로 바로 → 확인에서 n
+sc=$(printf '1\nn\n' | CWC_MODE=2 BI_INLINE=1 "$X" cwc 2>&1) && { echo "FAIL Stop 은 exit 130"; exit 1; } || [[ $? == 130 ]]
+grep -q 'SSH 연결 확인 → emmc' <<<"$sc" && ! grep -q '업데이트 방식' <<<"$sc" || { echo "FAIL CWC 자동 SSH"; exit 1; }
+# Nav: PC 에서 apk 찾기 (최근 파일 먼저) → 선택 → 확인에서 n (가짜 adb · 가짜 HOME — 실제 설치 없음)
+mkdir -p "$T/h/Downloads" "$T/h/Documents/nav" "$T/ab"; printf '#!/bin/sh\nexit 0\n' >"$T/ab/adb"; chmod +x "$T/ab/adb"
+: >"$T/h/Downloads/navi42-old.apk"; touch -d '1 day ago' "$T/h/Downloads/navi42-old.apk"; : >"$T/h/Documents/nav/navi42-new.apk"
+nv=$(printf '1\nn\n' | HOME=$T/h PATH=$T/ab:$PATH "$X" nav 2>&1) && { echo "FAIL nav: n 은 exit 130"; exit 1; } || [[ $? == 130 ]]
+grep -q '1.*navi42-new.apk' <<<"$nv" && grep -q "파일  $T/h/Documents/nav/navi42-new.apk" <<<"$nv" || { echo "FAIL nav: apk 선택"; exit 1; }
+nv=$(HOME=$T/h NAV_APK='none*.apk' PATH=$T/ab:$PATH "$X" nav 2>&1) && { echo "FAIL nav: apk 없으면 실패"; exit 1; }
+grep -q 'apk를 찾지 못했습니다' <<<"$nv" || { echo "FAIL nav: 없음 안내"; exit 1; }
+# CWC nand 성공 판정: 종료 코드가 아니라 fh_loader 로그 (실제 실패 로그 2026-12-22 11:35 기준)
+eval "$(grep -E '^nand_ok\(\)' "$X")"
+printf '{All Finished Successfully}\n' >"$T/n1"; nand_ok "$T/n1" || { echo "FAIL nand: 성공"; exit 1; }
+printf 'ERROR: function: sahara_main:1269 Sahara protocol error\n{ERROR: WritePort:5619 Could not write\nPress any key to exit\n' >"$T/n2"; nand_ok "$T/n2" && { echo "FAIL nand: Sahara 실패"; exit 1; }
+printf '{All Finished Successfully}\n{ERROR: WritePort:5619 Could not write\n' >"$T/n3"; nand_ok "$T/n3" && { echo "FAIL nand: 중간 실패"; exit 1; }
+: >"$T/n4"; nand_ok "$T/n4" && { echo "FAIL nand: 빈 로그"; exit 1; }
 # T32: 대상별 이미지 매핑 · 실패 경로는 END (ENDDO 면 중첩 DO 에서 계속 진행됨)
 M="$T/mcu/0.10.0.2Version"; mkdir -p "$M"
 for f in GCS_K324_M7_RH_slotA.elf GCS_K324_M7_RR_slotA.elf GrayVIP_IVT_GCS_N01RH_Blob.bin GrayVIP_IVT_XVC_N01_Blob.bin mcu-cwc-S32k358_slotA.elf \
@@ -44,6 +60,11 @@ grep -q 'LH — 이미지 없음' <<<"$mc" || { echo "FAIL mcu: 없는 대상 �
 "$X" mcu ZZ:ivt >/dev/null 2>&1 && { echo "FAIL mcu: 없는 대상은 실패"; exit 1; }
 "$X" status-kv | grep -q '^MCU' || { echo "FAIL mcu: 상태 키"; exit 1; }
 "$X" status-kv | grep -qP '^NET\t(ok|warn|bad)\t' || { echo "FAIL status: NET 키"; exit 1; }
+"$X" status-kv | grep -qP '^SDV\t(ok|bad)\t' || { echo "FAIL status: SDV 키"; exit 1; }
+# T32 미연결: 커널 로그에서 마지막 인식 시각 · 포트 (디버거가 꽂혀 있으면 건너뜀)
+mkdir -p "$T/jb"; printf '#!/bin/sh\necho "Dec 21 19:46:18 pc kernel: usb 4-2: New USB device found, idVendor=0897, idProduct=0005"\n' >"$T/jb/journalctl"; chmod +x "$T/jb/journalctl"
+mk=$(PATH=$T/jb:$PATH "$X" status-kv | grep '^MCU')
+[[ $mk != MCU$'\t'bad* ]] || grep -q '마지막 인식 19:46 · 포트 4-2' <<<"$mk" || { echo "FAIL t32: 마지막 인식"; exit 1; }
 # All = 가이드 순서 (XVC → RH K → RH N → CWC), 단계마다 JTAG 연결 안내
 al=$(printf '1\n4\nn\n3\n' | "$X" mcu 2>&1)
 [[ $(grep -oE '^  (XVC|RH|CWC) +(N|K|CWC) ' <<<"$al" | tr -s ' ' | tr '\n' '|') == ' XVC N | RH K | RH N | CWC CWC |' ]] || { echo "FAIL mcu: All 순서"; exit 1; }
