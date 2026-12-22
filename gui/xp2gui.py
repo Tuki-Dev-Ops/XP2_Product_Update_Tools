@@ -1427,7 +1427,7 @@ class App(Gtk.Window):
     # ── 시작 준비: xp2console prepare (P\t%\t문구 · R\t상태\t문구) → 게이지 · Terminal
     def prepare(self):
         self.prep_start, self.prep_done, self.prep_res = time.time(), False, []
-        GLib.timeout_add_seconds(90, lambda: self.prepared() and False)  # 멈춰도 화면은 넘어간다
+        GLib.timeout_add_seconds(90, self.prep_slow)  # 오래 걸려도(USB 복사 등) 화면은 넘어가고, 결과는 끝난 뒤 Terminal 에
         try:
             proc = Gio.Subprocess.new([CLI, "prepare"], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
         except GLib.Error:
@@ -1442,8 +1442,8 @@ class App(Gtk.Window):
             line = stream.read_line_finish_utf8(res)[0]
         except GLib.Error:
             line = None
-        if line is None:  # 끝 — 90초가 지나 화면이 먼저 넘어갔으면(USB 복사 등) 끝난 결과로 목록만 다시
-            self.rescan() if self.prep_done else self.prepared()
+        if line is None:  # 끝
+            self.prepared()
             return
         kind, _, rest = line.partition("\t")
         a, _, b = rest.partition("\t")
@@ -1454,6 +1454,15 @@ class App(Gtk.Window):
         elif kind == "R":
             self.prep_res.append((a, b))
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_prep_line)
+
+    def prep_slow(self):
+        """90초가 지나도 정리 중이면: 시작 화면만 걷고 계속 진행 — 가짜 결과(0개)는 찍지 않는다."""
+        if self.prep_done or self.closing or not getattr(self, "intro", None):
+            return False
+        self.term_log("info", "Check", "RUN", "업데이트 파일 정리 계속 진행 중 (파일이 많거나 USB 복사 중) · 끝나면 결과 표시")
+        self.intro.set_reveal_child(False)
+        GLib.timeout_add(800, lambda: (self.intro.destroy(), setattr(self, "intro", None)) and False)
+        return False
 
     def prepared(self):
         if self.prep_done or self.closing:

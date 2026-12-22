@@ -200,16 +200,23 @@ pkg_dirs(){
 updates_busy(){ local f; for f in "${XP2_LOCK_DIR:-$HOME/.cache/xp2console}"/*.lock; do [[ -e $f ]] && ! flock -n "$f" true && return 0; done; return 1; }
 # ── prepare: 앱 시작 화면의 작업 — 찾기 → 정리 → 검수 (P\t%\t문구 · R\t상태\t문구)
 prepare(){
- local out moved n
+ local moved n item=
  printf 'P\t5\t업데이트 파일 찾는 중\n'
  XP2_FRESH=1 cat_get; n=$(grep -c . <<<"$CATALOG")
  printf 'P\t30\t업데이트 파일 %s개 찾음\n' "$n"
  pkg_dirs; printf 'P\t33\t폴더 준비 완료 · %s\n' "${PKG_DIR/#"$HOME"/\~}"
  if updates_busy; then printf 'P\t60\t업데이트 진행 중 · 정리 건너뜀\n'
  else
-  printf 'P\t35\t폴더 정리 중 · 다른 디스크(USB)는 복사라 오래 걸릴 수 있음\n'
-  out=$(organize auto); moved=$(grep -c '→' <<<"$out")
-  grep '건너뜀' <<<"$out" | sed 's/^ *//' | while IFS= read -r l; do printf 'R\tinfo\t%s\n' "$l"; done
+  printf 'P\t35\t폴더 정리 중\n'
+  moved=0
+  while IFS= read -r l; do   # 옮기는 항목을 하나씩 시작 화면에 (USB 복사는 몇 분 걸릴 수 있어 무엇을 하는지 보이게)
+   case $l in
+    *'→'*'(복사)') printf 'P\t%d\t복사 중 (다른 디스크 · 몇 분 걸릴 수 있음) · %s\n' "$(( 35 + (moved < 24 ? moved : 24) ))" "$item"; moved=$((moved+1));;
+    *'→'*) printf 'P\t%d\t옮기는 중 · %s\n' "$(( 35 + (moved < 24 ? moved : 24) ))" "$item"; moved=$((moved+1));;
+    *건너뜀*|*실패*) printf 'R\tinfo\t%s\n' "${l#"${l%%[! ]*}"}";;
+    '  '[A-Z]*' v'*) item=$(awk '{print $1, $2}' <<<"$l")" · ${l##*/}";;
+   esac
+  done < <(organize auto)
   ((moved)) && { unset CATALOG; XP2_FRESH=1 cat_get; }
   printf 'P\t60\t정리 완료 · %s건 이동\n' "$moved"
   ((moved)) && printf 'R\tok\tpackages 로 %s건 정리\n' "$moved"
