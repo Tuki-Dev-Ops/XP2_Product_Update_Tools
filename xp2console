@@ -8,8 +8,8 @@ source "$HERE/lib/theme.sh"
 MCU_VER=${VER:-}   # 앱이 고른 버전 — AP 폴더에 같은 버전이 없어 VER 가 바뀌어도 MCU 는 이 버전 폴더로
 AP_BASE="${AP_BASE:-$HOME/Documents/AP}"          # 그 아래 '<버전> Version' 폴더들
 T32_BIN="${T32_BIN:-$HOME/Documents/T32/bin/pc_linux64}"
-[[ -x $T32_BIN/t32marm64 ]] || { f=$(find "$HOME/Documents" "$HOME" /opt -maxdepth 6 -type f -name t32marm64 -not -path '*/.*' 2>/dev/null | head -1); [[ -n $f ]] && T32_BIN=${f%/*}; }
 APP_VER="1.1.0"
+NAV_APK=${NAV_APK:-navi42-*.apk}   # 예: navi42-real-release-3.3.2-rc18.apk — 버전이 바뀌어도 찾고, 여러 개면 최근 파일부터
 # 업데이트 파일 넣는 곳: 저장소의 packages/ (build.sh 가 위치를 적어 둠 — 앱은 캐시에서 돌아서 직접 모른다)
 PKG_DIR=${XP2_PKG_DIR:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/xp2console/packages_dir" 2>/dev/null)}
 [[ -n ${XP2_PKG_DIR:-} ]] && mkdir -p "$PKG_DIR"   # 직접 지정한 곳은 없으면 만든다
@@ -46,6 +46,11 @@ cat_dev(){
   ff_all*.sh) echo IVI;;
   flash_tool) [[ $(ap_kind "${1%/*}") == AD ]] && echo AD;;               # AD 의 대표 파일
   flash_full_image.sh) [[ $(ap_kind "${1%/*}") == CWC ]] && echo CWC;;    # CWC 의 대표 파일
+  *.apk|*.APK) echo NAV;;                                                 # 네비 apk
+  prog_firehose_ddr.elf) [[ ${1,,} =~ sa8650|image-ext|/ad/ ]] || echo PCAT;;   # IVI 복구 이미지 (AD 패키지 안의 PCAT_BIN_DIR 은 IVI 에 쓰면 안 됨)
+  *.tgz|*.TGZ) [[ ${1,,} =~ sa8650|image-ext|/ad/ ]] || echo PTGZ;;
+  t32marm) echo T32;;                                                     # TRACE32 실행 파일 (PC 마다 설치 위치가 다름)
+  XP2_cmm) echo CMM;;                                                     # T32 스크립트 폴더
   *) echo MCU;;
  esac
 }
@@ -60,20 +65,29 @@ catalog_scan(){
  if [[ -n ${XP2_ROOTS:-} ]]; then read -ra roots <<<"$XP2_ROOTS"; else roots=("$PKG_DIR" "$HOME" "/media/$USER" "/run/media/$USER" /mnt); fi
  find "${roots[@]}" -maxdepth 9 \( -name '.*' -o -name node_modules -o -name snap -o -name __pycache__ \) -prune -o -type f \
   \( -name flash_tool -o -name flash_full_image.sh -o -name 'ff_all*.sh' \
-     -o -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \) -print 2>/dev/null |
+     -o -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \
+     -o -iname "$NAV_APK" -o -name prog_firehose_ddr.elf -o -iname '*PCAT*.tgz' -o \( -name t32marm -path '*/pc_linux64/*' -perm -u+x \) \) -print \
+  -o -type d -name XP2_cmm -print -prune 2>/dev/null |
  while IFS= read -r f; do
   d=$(cat_dev "$f"); [[ -n $d ]] || continue
-  [[ $d == MCU ]] && f=${f%/*}
+  case $d in
+   MCU|T32) f=${f%/*};;
+   PCAT) f=${f%/*}; [[ ${f##*/} =~ ^[0-9]+_ ]] && f=${f%/*};;          # 단계 폴더 '0_…' 안이면 그 위가 PCAT 최상위
+   NAV) printf 'NAV\t%s\t%s\n' "$(pkg_ver "${f%.*}")" "$f"; continue;;  # 확장자 '.apk' 의 점이 버전에 붙지 않게
+   PTGZ|CMM) printf '%s\t\t%s\n' "$d" "$f"; continue;;
+  esac
+  [[ $d == PCAT || $d == T32 ]] && { printf '%s\t\t%s\n' "$d" "$f"; continue; }
   # 버전: 패키지 이름의 .v<버전> → 파일 안 → 폴더 이름 ('새 폴더' · 날짜 폴더처럼 사람이 붙인 이름은 마지막)
   if [[ $f == *.v[0-9]* ]]; then v=$(pkg_ver "$f"); else v=$(content_ver "$f"); [[ -n $v ]] || v=$(pkg_ver "$f"); fi
   printf '%s\t%s\t%s\n' "$d" "$v" "$f"
  done | sort -u | sort -t$'\t' -k1,1 -k2,2V -k3,3V
 }
-# 5초마다 도는 상태 점검이 매번 PC 를 뒤지지 않게 30초 캐시 (XP2_FRESH=1 이면 새로)
+# 5초마다 도는 상태 점검(status-kv · 앱의 catalog)만 30초 캐시 — 업데이트 메뉴를 열 땐 늘 새로 (옮긴 직후 옛 경로를 쓰지 않게)
+[[ ${1:-} == @(status-kv|catalog) ]] && XP2_CACHE=1
 catalog(){
  local c=${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/catalog.tsv
  [[ -n ${XP2_ROOTS:-} ]] && { catalog_scan; return; }
- if [[ -z ${XP2_FRESH:-} && -f $c ]] && (( $(date +%s) - $(stat -c %Y "$c") < 30 )); then cat "$c"; return; fi
+ if [[ -n ${XP2_CACHE:-} && -z ${XP2_FRESH:-} && -f $c ]] && (( $(date +%s) - $(stat -c %Y "$c") < 30 )); then cat "$c"; return; fi
  mkdir -p "${c%/*}"; catalog_scan >"$c.$$" && mv "$c.$$" "$c"; cat "$c"
 }
 # newest <폴더> <find 조건...> : 그 폴더 아래 조건에 맞는 최신 파일 1개 (T32 이미지 등)
@@ -81,6 +95,7 @@ newest(){ local d=$1; shift; [[ -d $d ]] && find "$d" -type f "$@" 2>/dev/null |
 cat_get(){ [[ -n ${CATALOG+x} ]] || CATALOG=$(catalog); }
 dev_find(){ cat_get; awk -F'\t' -v d="$1" '$1==d{print $3}' <<<"$CATALOG"; }            # 장비의 모든 파일 (버전순)
 dev_vers(){ cat_get; awk -F'\t' -v d="$1" '$1==d && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
+[[ -x $T32_BIN/t32marm ]] || { f=$(dev_find T32 | sort | head -1); [[ -n $f ]] && T32_BIN=$f; }
 # dev_at <장비> <버전>: 그 버전 파일. 정확히 같은 버전이 없으면 0.6.3 ↔ 0.6.3-rc11 처럼 같은 계열
 dev_at(){
  cat_get; local f
@@ -112,7 +127,7 @@ organize(){
   [[ -n $dry ]] && return; mkdir -p "${4%/*}"; mv -n "$3" "$4" && printf '%s\t%s\n' "$3" "$4" >>"$log"; }
  XP2_FRESH=1 cat_get
  while IFS=$'\t' read -r dev ver path; do
-  [[ -n $dev && -n $ver && $path != "$PKG_DIR/$dev/$ver" && $path != "$PKG_DIR/$dev/$ver"/* ]] || continue   # 이미 제자리
+  [[ $dev == @(AD|CWC|IVI|MCU) && -n $ver && $path != "$PKG_DIR/$dev/$ver" && $path != "$PKG_DIR/$dev/$ver"/* ]] || continue   # 이미 제자리
   if [[ $dev == MCU ]]; then   # 이미지 파일만 버전 폴더로 (다운로드 폴더 같은 데 섞여 있어도 다른 파일은 그대로)
    for f in "$path"/*IVT_*_Blob.bin "$path"/GCS_*_slotA.elf "$path"/mcu-cwc-*; do
     [[ -f $f && ! -e $PKG_DIR/MCU/$ver/${f##*/} ]] && move MCU "$ver" "$f" "$PKG_DIR/MCU/$ver/${f##*/}"; done
@@ -138,7 +153,7 @@ verify(){
  local dev ver path d m
  cat_get
  while IFS=$'\t' read -r dev ver path; do
-  [[ -n $dev ]] || continue
+  [[ $dev == @(AD|CWC|IVI|MCU) ]] || continue
   d=${path%/*}; m=
   [[ $dev == @(AD|CWC) && $path == "$PKG_DIR"/* ]] &&   # 압축 풀기 · 복사로 빠진 실행 권한을 다시 (packages 안만)
    find "$d" -maxdepth 3 -type f \( -name flash_tool -o -name '*.sh' \) ! -perm -u+x -exec chmod u+x {} + 2>/dev/null
@@ -162,7 +177,7 @@ pkg_dirs(){
  for dev in AD IVI CWC MCU NAV PCAT; do mkdir -p "$PKG_DIR/$dev"; g=$HERE/packages/$dev/README.md; [[ -f $g ]] && cp -n "$g" "$PKG_DIR/$dev/" 2>/dev/null; done
  [[ -f $HERE/packages/README.md ]] && cp -n "$HERE/packages/README.md" "$PKG_DIR/" 2>/dev/null
  while IFS=$'\t' read -r dev ver path; do
-  [[ -n $dev && -n $ver ]] || continue
+  [[ $dev == @(AD|CWC|IVI|MCU) && -n $ver ]] || continue
   mkdir -p "$PKG_DIR/$dev/$ver"
   [[ -f $PKG_DIR/$dev/$ver/README.md ]] || if [[ $dev == MCU ]]; then printf '# MCU v%s\n\nT32 이미지 파일을 이 폴더에 바로 넣으세요.\n' "$ver"
    else printf '# %s v%s\n\n패키지 폴더를 통째로 넣으세요: `%s/`\n' "$dev" "$ver" "$(pkg_name "$path")"; fi >"$PKG_DIR/$dev/$ver/README.md"
@@ -191,7 +206,7 @@ prepare(){
  verify
  printf 'P\t100\t준비 완료\n'
 }
-versions(){ cat_get; awk -F'\t' '$1!="MCU" && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
+versions(){ cat_get; awk -F'\t' '$1~/^(AD|CWC|IVI)$/ && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
 resolve(){
  cat_get
  [[ -n ${VER:-} && -n $(dev_at AD "$VER")$(dev_at CWC "$VER")$(dev_at IVI "$VER") ]] || VER=$(versions | tail -1)
@@ -215,16 +230,12 @@ probe(){ timeout 1 bash -c "</dev/tcp/$1/22" 2>/dev/null; }   # flash_tool 이 �
 t32_seen(){ journalctl -k -b -q --no-pager -o short -g 'idVendor=0897' 2>/dev/null | tail -1 | sed -nE 's/^\S+ +\S+ +([0-9]{2}:[0-9]{2}).* usb ([0-9.-]+): .*/\1 · 포트 \2/p'; }
 # Nav: IVI GVM 의 네트워크 adb 로 내비 apk 설치
 NAV_IP=10.0.14.0:5555
-NAV_APK=${NAV_APK:-navi42-*.apk}   # 예: navi42-real-release-3.3.2-rc18.apk — 버전이 바뀌어도 찾고, 여러 개면 최근 파일부터
 nav_up(){ timeout 1 bash -c "</dev/tcp/${NAV_IP%:*}/${NAV_IP#*:}" 2>/dev/null; }
-nav_apks(){ find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 -type f -iname "$NAV_APK" -not -path '*/.*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2- | head -9; }
+nav_apks(){ dev_find NAV | while IFS= read -r f; do printf '%s\t%s\n' "$(stat -c %Y "$f")" "$f"; done | sort -rn | cut -f2- | head -9; }   # PC 스캔 결과 (최근 파일부터)
 # IVI 복구(PCAT): 이미지 폴더(0~3 하위 폴더) 또는 압축(*PCAT*.tgz)
-# AP 패키지 · AD 폴더는 빼고 찾는다 — AD(SA8650) 패키지에도 PCAT_BIN_DIR 이 있어 IVI 에 쓰면 안 된다
-PCAT_SKIP=(\( -path "$AP_BASE" -o -name '.*' -o -iname AD \) -prune -o)
 # pcat_roots: prog_firehose_ddr.elf 가 있는 곳의 PCAT 최상위 (단계 폴더 '0_…' 안이면 그 위)
-pcat_roots(){ local f d; find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 8 "${PCAT_SKIP[@]}" -type f -name prog_firehose_ddr.elf -print 2>/dev/null |
- while read -r f; do d=${f%/*}; [[ ${d##*/} =~ ^[0-9]+_ ]] && d=${d%/*}; echo "$d"; done | sort -u | head -9; }
-pcat_tgz(){ find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 "${PCAT_SKIP[@]}" -type f -iname '*PCAT*.tgz' -print 2>/dev/null | head -9; }
+pcat_roots(){ dev_find PCAT | sort -u | head -9; }   # PC 스캔 결과 (AD 패키지 안 것은 cat_dev 가 뺌)
+pcat_tgz(){ dev_find PTGZ | head -9; }
 # pcat_role <폴더>: prov · cdt · sail · ufs — 폴더 이름이 먼저, 없으면 파일 내용(provision xml · SAIL_ 라벨 · cdt 라벨)
 pcat_role(){
  local d=$1 x n=0 sail=0 b=${1##*/}

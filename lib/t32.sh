@@ -7,7 +7,13 @@ T32_WORK="$HOME/.cache/xp2console/t32"
 T32_EXE=t32marm64; [[ -x $T32_BIN/$T32_EXE ]] || T32_EXE=t32marm
 T32_TIMEOUT="${T32_TIMEOUT:-2400}"                      # 25MB IVT blob 을 JTAG 로 쓰는 시간 여유
 # 가이드의 T32 스크립트 — 기본 위치에 없으면 TRACE32 폴더 아래 XP2_cmm 에서 찾는다
-t32_cmm_path(){ [[ -f $T32_ROOT/cmm/$1 ]] && { echo "$T32_ROOT/cmm/$1"; return; }; find "$T32_ROOT" -type f -path "*XP2_cmm*" -name "${1##*/}" 2>/dev/null | sort | head -1; }
+# 그래도 없으면 PC 스캔에서 찾은 XP2_cmm 폴더들 (TRACE32 와 따로 복사해 둔 PC)
+t32_cmm_path(){
+ [[ -f $T32_ROOT/cmm/$1 ]] && { echo "$T32_ROOT/cmm/$1"; return; }
+ local r; r=$(find "$T32_ROOT" -type f -path "*XP2_cmm*" -name "${1##*/}" 2>/dev/null | sort | head -1)
+ [[ -n $r ]] || r=$(dev_find CMM | while IFS= read -r d; do find "$d" -type f -name "${1##*/}" 2>/dev/null; done | sort | head -1)
+ echo "$r"
+}
 GCS_CMM=$(t32_cmm_path XP2_cmm/Gcs/s32k3.cmm)            # GCS K (가이드: s32k3.cmm) — S32K3x4 · ReProgram.ALL + /DIFF 검증
 CWC_CMM=$(t32_cmm_path s32k358_test.cmm)                  # CWC: s32k358_test.cmm (S32K358 · JTAG) — 0x400000–0xBFFFFF erase
 IVT_CMM=$(t32_cmm_path XP2_cmm/ivt/deploy/Write_IVT_Blob.cmm)  # XVC · GCS N (가이드: GrayVIP_StartGrayVIPMenu.cmm 의 [Write IVT] 버튼이 부르는 스크립트)

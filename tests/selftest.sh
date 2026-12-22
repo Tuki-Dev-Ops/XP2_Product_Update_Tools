@@ -2,7 +2,7 @@
 # 버전 폴더 탐색 자가검증: 최신 버전 자동 선택 · 저장된 버전 우선 · AD/CWC flash_tool 혼동 없음
 set -eu
 X="$(cd "$(dirname "$0")/.." && pwd)/xp2console"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d); trap 'rm -rf "$T" "$T-sail"' EXIT
 export XP2_LOCK_DIR=$T   # 실제 업데이트가 쥔 장비 잠금과 겹치지 않게
 for v in 0.7.1.1 0.10.0.2; do
  for p in AD/ext.v$v-003/flash_image-ext/flash_tool CWC/mini.v$v-002/flash_image-mini/flash_full_image.sh CWC/mini.v$v-002/flash_image-mini/flash_sa525m-nand-image-bsp/flash_nand_only_linux.sh IVI/gen4.v$v-001/image/ff_all.sh; do
@@ -57,7 +57,7 @@ mkdir -p "$T/r/a" "$T/r/b" "$T/r/c"; echo '<program label="SAIL_DLP" filename="x
 echo '<program label="xbl_a" filename="x"/>' >"$T/r/c/rawprogram0.xml"; echo '<program label="SAIL_HYP"/>' >"$T/r/c/rawprogram9.xml"
 [[ $(pcat_role "$T/r/a") == sail && $(pcat_role "$T/r/b") == prov && $(pcat_role "$T/r/c") == ufs ]] || { echo "FAIL pcat: 내용으로 역할"; exit 1; }
 # 전체(2)는 Provisioning · CDT · SAIL 이 다 있어야 시작
-mv "$T/h/Documents/ivi/pcat/2_SPINOR_SAIL_NOR" "$T/h/sail_moved"
+mv "$T/h/Documents/ivi/pcat/2_SPINOR_SAIL_NOR" "$T-sail"   # 스캔 범위(XP2_ROOTS=$T) 밖으로
 pc=$(printf '2\n' | HOME=$T/h "$X" pcat 2>&1) && { echo "FAIL pcat: SAIL 없으면 전체는 실패"; exit 1; }
 grep -q '전체 복구에 필요한 SAIL' <<<"$pc" || { echo "FAIL pcat: 전체 누락 안내"; exit 1; }
 # T32: 대상별 이미지 매핑 · 실패 경로는 END (ENDDO 면 중첩 DO 에서 계속 진행됨)
@@ -141,6 +141,11 @@ cg=$(XP2_ROOTS=$W "$X" catalog)
 grep -qP '^MCU\t1.4.0-rc2\t' <<<"$cg" && grep -qP '^IVI\t2.1.0\t' <<<"$cg" || { echo "FAIL catalog: 파일 안 버전"; echo "$cg"; exit 1; }
 HOME=$T/h2 XP2_ROOTS="$W $T/pk5" XP2_PKG_DIR=$T/pk5 "$X" organize >/dev/null
 [[ -f $T/pk5/MCU/1.4.0-rc2/GrayVIP_IVT_XVC_N01_Blob.bin && -f "$W/새 폴더 2026.12.01/메모.txt" && ! -e $T/pk5/MCU/1.4.0-rc2/메모.txt ]] || { echo "FAIL organize: MCU 이미지만"; find "$T/pk5" "$W"; exit 1; }
+# T32: 설치 위치 · 스크립트 폴더가 PC 마다 달라도 (실행 파일 t32marm · XP2_cmm 폴더로)
+V=$T/t32any; mkdir -p "$V/툴/Lauterbach 2024/bin/pc_linux64" "$V/받은 파일/XP2_cmm/Gcs"
+install -m755 /dev/null "$V/툴/Lauterbach 2024/bin/pc_linux64/t32marm"; : >"$V/받은 파일/XP2_cmm/Gcs/s32k3.cmm"
+cg=$(XP2_ROOTS=$V "$X" catalog)
+grep -qP '^T32\t\t.*/Lauterbach 2024/bin/pc_linux64$' <<<"$cg" && grep -qP '^CMM\t\t.*/받은 파일/XP2_cmm$' <<<"$cg" || { echo "FAIL catalog: T32 위치"; echo "$cg"; exit 1; }
 # 다른 디스크(USB 등): 원본은 두고 복사 · 임시 폴더가 남지 않음 (/dev/shm 이 다른 파일시스템일 때만)
 U=/dev/shm/xp2test-$$
 if mkdir -p "$U/0.8.0 Version/a/PCAT_BIN_DIR" 2>/dev/null && [[ $(stat -c %d "$U") != $(stat -c %d "$T") ]]; then
