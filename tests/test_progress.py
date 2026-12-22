@@ -108,3 +108,29 @@ assert options(["random output"], "password:") == []
 assert options(["  1  a", "  2  b", "[+] done", "  1  x", "  2  y"], "") == [("1", "x"), ("2", "y")]
 assert [k for k, _ in options(["[1] a (v1 / x.sh)", "[2] b", "┄┄┄┄", "[0] back", "━━━━", "", "┌──(root@blackice)─[IVI MODE (1 / 2 / 3 / 0)]"], "└─#")] == ["1", "2", "0"]
 print("options OK")
+
+# Plan: 단계별 예상 시간(지난 성공 기록)으로 전체 % · 남은 시간, 입력 대기는 빼고 잰다
+import tempfile as _tf, os as _os
+from progress import Plan
+_d = _tf.mkdtemp(); _p = _os.path.join(_d, "d.json")
+pl = Plan(_p, "CWC")
+pl.stage(1, 2, 0); s, f, sl, tl, g = pl.estimate(None, 10)
+assert (s, f, sl, tl) == (0.0, 0.0, None, None)          # 기록 없음 → 같은 비중 · 남은 시간 모름
+pl.stage(2, 2, 10); pl.hold(20); pl.release(50)           # 2단계 중 30초 입력 대기
+pl.commit(110)                                            # 1단계 10초 · 2단계 100-30=70초
+assert Plan(_p, "CWC").hist == {"CWC": {"2": {"1": 10.0, "2": 70.0}}}, Plan(_p, "CWC").hist
+pl = Plan(_p, "CWC"); pl.stage(1, 2, 0)
+s, f, sl, tl, g = pl.estimate(None, 5)                    # 예상 10초 중 5초 → 단계 50%(추정), 전체 5/80
+assert g and s == 0.5 and abs(f - 5 / 80) < 1e-9 and sl == 5 and tl == 75
+pl.stage(2, 2, 10); s, f, sl, tl, g = pl.estimate(0.25, 30)  # 실제 진행 25% 를 20초에 → 단계 남음 60초
+assert not g and sl == 60 and tl == 60 and abs(f - (10 + 0.25 * 70) / 80) < 1e-9
+s, f, sl, tl, g = pl.estimate(None, 500)                  # 예상보다 늦으면 95% 에서 멈추고 남음 0
+assert s == 0.95 and sl == 0
+pl.commit(110); assert Plan(_p, "CWC").hist["CWC"]["2"] == {"1": 10.0, "2": 85.0}  # 0.5·70 + 0.5·100
+assert Plan(_os.path.join(_d, "없음.json"), "X").expected(3) is None
+open(_p, "w").write("{깨짐"); assert Plan(_p, "CWC").hist == {}
+print("plan OK")
+assert classify('flashed "cdt" successfully') == ("sub", "cdt")             # qdl (IVI PCAT) 파일 하나 끝
+assert hint([], "root@10.0.13.0's password: ").startswith("IVI PVM 비밀번호")
+print("pcat progress OK")
+assert hint(["  1  UFS만 (권장 · 일반 복구)"], "복구 범위").startswith("1 UFS만"); print("pcat hint OK")

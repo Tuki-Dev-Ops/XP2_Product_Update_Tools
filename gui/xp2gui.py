@@ -9,6 +9,7 @@
 케이블·장치를 기다리는 동안은 '연결 대기', 값이나 선택을 기다리면 '입력 대기'로 표시한다.
 의존성: python3-gi, gir1.2-vte-2.91, util-linux script (Ubuntu 기본).
 """
+import json
 import os
 import re
 import shlex
@@ -26,12 +27,16 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango, Vte  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from progress import LineFeed, auto_answer, classify, clean, hint, is_input_prompt, options, percentage, secret  # noqa: E402
+from progress import LineFeed, Plan, auto_answer, classify, clean, hint, is_input_prompt, options, percentage, secret  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 CLI = os.path.join(HERE, "xp2console")
 ICON = os.path.join(HERE, "assets", "xp2console.svg")
+LOGO = os.path.join(HERE, "assets", "42dot-logo.svg")
+MARK = os.path.join(HERE, "assets", "42dot-mark.png")  # 심볼, 투명도 3% 로 구워 둠
 LOG_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "xp2console", "logs")
+DUR_FILE = os.path.join(os.path.dirname(LOG_DIR), "durations.json")  # 단계별 소요 시간 (성공 기록)
+VER_FILE = os.path.join(os.path.dirname(LOG_DIR), "installed.json")  # 장비별 마지막 성공 업데이트 버전
 
 # 장비: (키, 명령, 실행 버튼 문구)
 DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash"), ("MCU", "mcu", "run")]
@@ -43,28 +48,38 @@ CONSOLE = {"sdv"}  # 대화형 콘솔 작업
 MIRROR = {"vcheck", "ping"}  # 결과 화면(표 · 색)을 터미널 그대로 보여 줄 도구
 # Lucide 아이콘 (assets/icons, ISC)
 ICONS = {"AD": "car-front", "IVI": "monitor", "CWC": "radio-tower", "MCU": "cpu",
-         "vcheck": "badge-check", "ping": "activity", "sdv": "terminal", "vlan": "network", "nav": "navigation"}
+         "vcheck": "badge-check", "ping": "activity", "sdv": "terminal", "vlan": "network", "nav": "navigation", "pcat": "life-buoy"}
 # 사이드바 메뉴 — 설명 없이 이름만
-# 도구 → 필요한 연결 (status-kv 키): 유선 랜(NET) · AD Main SSH(SDV)
-GATE = {"vcheck": "NET", "ping": "NET", "vlan": "NET", "sdv": "SDV", "nav": "NAV"}
+# 도구 → 필요한 연결 (status-kv 키): 유선 랜(NET) · AD Main SSH(SDV) · IVI adb(NAV) · PCAT 이미지 · IVI 연결(PCAT)
+GATE = {"vcheck": "NET", "ping": "NET", "sdv": "SDV", "nav": "NAV", "pcat": "PCAT"}  # VLAN 은 인식 전에도 설정할 수 있어야 해서 막지 않는다
+# 사이드바 섹션: 업데이트 장비(DEVICES) 앞에 붙는 머리말 · 그 뒤 도구 메뉴 (명령, 작업 이름, 사이드바 문구)
+DEVICE_SECTIONS = {"AD": "AP", "MCU": "MCU"}
 MENU = [
-    ("TOOLS", [("vcheck", "Version Check"), ("ping", "Ping"), ("sdv", "SDV Console")]),
-    ("APP", [("nav", "Nav")]),
-    ("SETUP", [("vlan", "VLAN 129")]),
+    ("NAV", [("nav", "Navigation", None)]),
+    ("RESTORATION", [("pcat", "IVI Restore", "IVI")]),  # 작업 이름은 IVI 업데이트와 달라야 한다 (같으면 서로를 종료)
+    ("TOOLS", [("vlan", "VLAN", None), ("vcheck", "Version Check", None), ("ping", "Ping Test", None), ("sdv", "Console", None)]),
 ]
 
 # 디자인 — 해커 터미널 톤: 순흑 배경 · 인광(phosphor) 녹색 글자 · 스캔라인 · 강조색 글로우 · 1px 선
 T = {
-    "bg": "#020502", "surface": "#040A05", "raised": "#08140A", "line": "#0D2412", "border": "#174A22",
-    "fg": "#B8F5C4", "fg2": "#7FD68F", "mutedfg": "#4A9A5A", "faint": "#2C6236",
-    "green": "#39FF6A", "red": "#FF4D4D", "amber": "#FFB020", "cyan": "#2EE6D6",
+    "bg": "#0A0A0A", "surface": "#111111", "raised": "#1C1C1C", "line": "#242424", "border": "#363636",
+    "fg": "#EDEDED", "fg2": "#BDBDBD", "mutedfg": "#8A8A8A", "faint": "#555555",
+    "green": "#FFFFFF", "red": "#E5484D", "amber": "#A3A3A3", "cyan": "#D4D4D4",  # 이름은 역할(정상·실패·대기·진행), 색은 흑백 계열
 }
 CSS = """
-* { font-family: "Ubuntu Sans Mono", "Noto Sans Mono CJK KR", monospace; border-radius: 0; }
+* { font-family: "Ubuntu Sans", "Noto Sans CJK KR", sans-serif; border-radius: 0; }
+.splash { background: #000000; }
+.hometabs button { background: transparent; background-image: none; border: none; border-bottom: 2px solid transparent;
+                   box-shadow: none; color: @mutedfg; padding: 6px 16px; }
+.hometabs button:hover { color: @fg; }
+.hometabs button:checked { color: @fg; border-bottom-color: @fg; }
+.targetcombo button { background: transparent; background-image: none; border: 1px solid @border; box-shadow: none;
+                      color: @fg; padding: 2px 8px; min-height: 24px; font-size: 11px; font-weight: 700; }
+.targetcombo button:hover { border-color: @fg2; }
+.carver { color: @fg; font-size: 12px; font-weight: 700; }
+.doneart { font-family: "Ubuntu Sans Mono", monospace; color: @fg; font-size: 12px; font-weight: 700; padding: 6px 0; }
 window, .main { background: @bg; color: @fg; font-size: 13px; }
-/* CRT 스캔라인 — 아주 옅게, 글자 대비는 그대로 */
-notebook > stack, .sidebar { background-color: @bg;
-  background-image: repeating-linear-gradient(180deg, alpha(@green, 0.022) 0px, alpha(@green, 0.022) 1px, transparent 1px, transparent 3px); }
+notebook > stack { background-color: @bg; }
 .sidebar { background-color: @surface; }
 decoration { border-radius: 0; box-shadow: 0 0 0 1px @line; }
 headerbar, headerbar.titlebar { background: @bg; border-bottom: 1px solid @line; box-shadow: none; min-height: 38px; padding: 0 6px 0 16px; border-radius: 0; }
@@ -73,20 +88,21 @@ headerbar button:hover { background: @raised; }
 .brand { font-weight: 700; color: @fg; }
 .prompt { color: @mutedfg; }
 .brandver { color: @mutedfg; }
-.accent { color: @green; text-shadow: 0 0 6px alpha(@green, 0.55); }
+.accent { color: @green; }
 
 .sidebar { background: @surface; border-right: 1px solid @line; }
 .section { color: @mutedfg; font-size: 11px; margin: 20px 18px 6px 18px; letter-spacing: 1px; }
 .row { min-height: 32px; margin: 0; padding: 0 18px; background: transparent; background-image: none; border: none;
        border-left: 2px solid transparent; box-shadow: none; color: @fg2; transition: background-color 120ms ease-out; }
-.row:hover { background: @raised; border-left-color: @green; color: @green; text-shadow: 0 0 6px alpha(@green, 0.45); }
+.row:hover { background: @raised; border-left-color: @green; color: @green; }
 .row:active { background: @line; }
+.blocked { opacity: 0.45; }
 .key { font-weight: 700; color: @fg; }
 button:disabled { opacity: 0.35; }
 button:focus { outline-color: @green; outline-style: solid; outline-width: 1px; outline-offset: -2px; }
 
 .dot { min-width: 6px; min-height: 6px; background: @faint; }
-.dot.ok { background: @green; box-shadow: 0 0 6px alpha(@green, 0.8); } .dot.bad { background: @red; } .dot.warn { background: @amber; }
+.dot.ok { background: @green; } .dot.bad { background: @red; } .dot.warn { background: @amber; }
 .st { font-size: 11px; color: @mutedfg; }
 .st.ok { color: @green; } .st.bad { color: @red; } .st.warn { color: @amber; }
 
@@ -95,26 +111,29 @@ notebook, notebook:focus, notebook > stack, notebook > header { outline: none; b
 notebook header { background: @bg; border-bottom: 1px solid @line; }
 notebook tab { padding: 4px 14px; color: @mutedfg; min-height: 26px; border-right: 1px solid @line; transition: color 120ms ease-out; }
 notebook tab:hover { color: @fg2; }
-notebook tab:checked { color: @green; background: @bg; box-shadow: inset 0 -2px @green; text-shadow: 0 0 6px alpha(@green, 0.5); }
+notebook tab:checked { color: @green; background: @bg; box-shadow: inset 0 -2px @green; }
 .tabclose { padding: 0 3px; min-width: 16px; min-height: 16px; border: none; background: transparent; background-image: none;
             box-shadow: none; color: @faint; font-size: 11px; }
 .tabclose:hover { color: @red; }
 
-.h1 { font-size: 15px; font-weight: 700; color: @green; text-shadow: 0 0 8px alpha(@green, 0.5); }
+.h1 { font-size: 15px; font-weight: 700; color: @green; }
 .meta { color: @mutedfg; font-size: 11px; }
 .thead { color: @mutedfg; font-size: 11px; padding: 0 0 8px 0; border-bottom: 1px solid @border; }
 .trow { padding: 12px 0; border-bottom: 1px solid @line; }
+.liverow { border-left: 3px solid transparent; padding-left: 8px; }
+.liverow.liverun { border-left-color: @cyan; background: alpha(@cyan, 0.07); }
+.liverow.livelast { border-left-color: @border; opacity: 0.7; }
 .hint { color: @mutedfg; }
 .act { background: transparent; background-image: none; color: @fg2; border: 1px solid @border; min-height: 26px; min-width: 64px;
        padding: 0 12px; box-shadow: none; transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out; }
-.act:hover { color: @bg; background: @green; border-color: @green; box-shadow: 0 0 10px alpha(@green, 0.45); }
-.targetver { color: @green; font-size: 11px; font-weight: 700; text-shadow: 0 0 6px alpha(@green, 0.45); }
+.act:hover { color: @bg; background: @green; border-color: @green; }
+.targetver { color: @green; font-size: 11px; font-weight: 700; }
 .pick { min-width: 52px; }
 .pick:checked { color: @green; background: alpha(@green, 0.10); border-color: @green; }
 .pick:checked:hover { color: @bg; background: @green; }
 .go { min-width: 96px; }
 .field { background: @surface; color: @fg; border: 1px solid @border; padding: 6px 10px; min-height: 28px; box-shadow: none; caret-color: @green; }
-.field:focus { border-color: @green; box-shadow: 0 0 8px alpha(@green, 0.35); }
+.field:focus { border-color: @green; }
 .inbar { background: @bg; border-top: 1px solid @border; padding: 16px 28px 8px 28px; }
 .inq { color: @amber; }
 .inhint { color: @amber; font-size: 12px; padding: 8px 0 4px 0; }
@@ -125,7 +144,7 @@ button.stop:hover { color: @bg; background: @red; border-color: @red; }
 .statusbar { background: @surface; border-top: 1px solid @line; padding: 3px 18px; }
 .statusbar label { color: @mutedfg; font-size: 11px; }
 /* 오른쪽 아래 동시 작업 패널 */
-.dock { background: alpha(@surface, 0.97); border: 1px solid @border; box-shadow: 0 0 16px alpha(@green, 0.16); padding: 8px 12px 10px 12px; }
+.dock { background: alpha(@surface, 0.97); border: 1px solid @border; padding: 8px 12px 10px 12px; }
 .dockhead { color: @mutedfg; font-size: 11px; letter-spacing: 1px; }
 .dockrow { padding: 7px 0 2px 0; border-top: 1px solid @line; }
 .dockrow:hover .dockname { color: @green; }
@@ -134,19 +153,19 @@ button.stop:hover { color: @bg; background: @red; border-color: @red; }
 .dockstep { color: @mutedfg; font-size: 11px; }
 
 .jobhead { padding: 18px 26px 12px 26px; border-bottom: 1px solid @line; }
-.jobtitle { font-size: 15px; font-weight: 700; color: @green; text-shadow: 0 0 8px alpha(@green, 0.5); }
+.jobtitle { font-size: 15px; font-weight: 700; color: @green; }
 .state { font-size: 11px; font-weight: 700; color: @mutedfg; }
-.state.run { color: @cyan; text-shadow: 0 0 6px alpha(@cyan, 0.6); } .state.ok { color: @green; text-shadow: 0 0 6px alpha(@green, 0.6); }
-.state.fail { color: @red; text-shadow: 0 0 6px alpha(@red, 0.6); } .state.wait { color: @amber; } .state.stop { color: @amber; }
+.state.run { color: @cyan; } .state.ok { color: @green; }
+.state.fail { color: @red; } .state.wait { color: @amber; } .state.stop { color: @amber; }
 .stats { color: @mutedfg; font-size: 12px; }
 .jobnow { color: @mutedfg; font-size: 11px; }
-.pct { color: @green; font-size: 12px; font-weight: 700; text-shadow: 0 0 6px alpha(@green, 0.5); }
+.pct { color: @green; font-size: 12px; font-weight: 700; }
 .pct.fail { color: @red; }
-.livepct { color: @fg2; font-size: 11px; }
+.livepct { color: @fg; font-size: 13px; font-weight: 700; }
 .livecommand { color: @cyan; font-size: 11px; }
 
 progressbar trough { min-height: 6px; background: @line; border: 1px solid @border; border-radius: 0; }
-progressbar progress { min-height: 6px; background: @green; border: none; border-radius: 0; box-shadow: 0 0 8px alpha(@green, 0.6); }
+progressbar progress { min-height: 6px; background: @green; border: none; border-radius: 0; }
 progressbar.run progress { background: @green; }
 progressbar.fail progress { background: @red; }
 progressbar.thin trough, progressbar.thin progress { min-height: 2px; border: none; }
@@ -158,7 +177,7 @@ list row:hover { background: alpha(@green, 0.04); }
 .step { padding: 5px 26px; }
 .step.run { background: alpha(@green, 0.05); }
 .tag { font-weight: 700; }
-.tag.ok { color: @green; text-shadow: 0 0 6px alpha(@green, 0.6); } .tag.fail { color: @red; text-shadow: 0 0 6px alpha(@red, 0.6); }
+.tag.ok { color: @green; } .tag.fail { color: @red; }
 .tag.warn, .tag.wait { color: @amber; } .tag.run { color: @cyan; } .tag.info { color: @faint; }
 .steptitle { color: @fg; }
 .stepdetail { color: @mutedfg; font-size: 11px; }
@@ -175,8 +194,11 @@ selection, *:selected { background: @green; color: @bg; }
 tooltip, tooltip * { background: @raised; color: @fg; border-radius: 0; }
 """
 CSS = "".join(f"@define-color {k} {v};\n" for k, v in T.items()) + CSS
+if os.path.exists(MARK):  # 42dot 심볼을 본문 오른쪽 아래 배경에 은은하게 — 표 · 버튼은 그 위에 그대로
+    CSS += ('.mainnb > stack { background-image: url("%s"); background-repeat: no-repeat;'
+            ' background-position: 96%% 94%%; background-size: 340px auto; }\n' % GLib.filename_to_uri(MARK))
 
-PALETTE = ["#020502", "#FF4D4D", "#39FF6A", "#FFB020", "#4FC3F7", "#C792EA", "#2EE6D6", "#7FD68F",
+PALETTE = ["#0A0A0A", "#FF4D4D", "#39FF6A", "#FFB020", "#4FC3F7", "#C792EA", "#2EE6D6", "#7FD68F",
            "#2C6236", "#FF7070", "#7CFF9C", "#FFCB5C", "#81D4FA", "#DDB3FF", "#6FF5E8", "#B8F5C4"]
 TAG = {"ok": "[ OK ]", "fail": "[FAIL]", "warn": "[WARN]", "wait": "[WAIT]", "info": "[ ·· ]"}
 SPIN = "|/-\\"
@@ -285,6 +307,25 @@ def display_version(version):
     return version if version.lower().startswith("v") else f"v{version}"
 
 
+def installed_versions(path=None):
+    try:
+        with open(path or VER_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_installed(device, version, path=None):
+    """성공한 업데이트의 버전을 기록 — 다음 LIVE UPDATES 의 PREV VER 로 보인다."""
+    path = path or VER_FILE
+    data = installed_versions(path)
+    data[device] = version
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f)
+    os.replace(path + ".tmp", path)
+
+
 def device_name(device):
     return DEVICE_NAMES.get(device, device)
 
@@ -385,9 +426,12 @@ class Step:
         self.detail.set_no_show_all(True)
         self.bar = Gauge("thin", "run")
         self.bar.set_no_show_all(True)
+        self.meta = label("", "stepdetail")  # 단계 45% · 남음 ~2:10
+        self.meta.set_no_show_all(True)
         col.pack_start(self.title, False, False, 0)
         col.pack_start(self.detail, False, False, 0)
         col.pack_start(self.bar, False, False, 2)
+        col.pack_start(self.meta, False, False, 0)
         self.box.pack_start(label(time.strftime("%H:%M:%S"), "steptime", valign=Gtk.Align.START), False, False, 0)
         self.box.pack_start(self.tag, False, False, 0)
         self.box.pack_start(col, True, True, 0)
@@ -408,6 +452,7 @@ class Step:
         else:
             self.tag.set_text(TAG[state])
             self.bar.hide()
+            self.meta.hide()
         if detail and detail != self.title.get_text():
             self.detail.set_text(detail)
             self.detail.show()
@@ -428,15 +473,21 @@ class Job(Gtk.Box):
         self.app, self.name = app, title
         self.display_name = device_name(title)
         self.target_version = target_version
+        car = getattr(app, "car", {}).get(CAR_KEYS.get(title))
+        self.prev_version = short_ver(car) if car else installed_versions().get(title)  # 차량에서 읽은 값 우선
         self.mirror = cmd in MIRROR
         self.console = cmd in CONSOLE  # 대화형 콘솔: 타임라인 대신 출력 창 + 매 프롬프트마다 입력 바
+        self.update = not (self.mirror or self.console or cmd == "vlan")  # 도구가 아닌 실제 업데이트
         self.running, self.cur, self.waiting = True, None, None
         self.closed = False
         self.input_secret = False
         self.asked = self.answered = ""
         self.pid = None  # 이미 답한 프롬프트 줄을 다시 묻지 않게
         self.explicit_pct = None
-        self.stage, self.sub_units = None, 0  # stage: xp2console [Step i/N] — 전체 = (i-1 + 단계 안 진행) / N
+        self.stage, self.sub_units = None, 0  # stage: xp2console [Step i/N] — 전체 = 단계 예상 시간 비중 (Plan)
+        self.plan = Plan(DUR_FILE, title)
+        self.last_fail = None
+        self.left = None  # 전체 남은 초 (모르면 None)
         command_args = shlex.split(cmd)
         if not command_args:
             raise ValueError("실행 명령이 비어 있습니다.")
@@ -490,6 +541,9 @@ class Job(Gtk.Box):
         self.now = label("", "jobnow")
         self.now.set_ellipsize(Pango.EllipsizeMode.END)
         head.pack_start(self.now, False, False, 0)
+        self.done_art = label(DONE_ART, "doneart")
+        self.done_art.set_no_show_all(True)  # 업데이트 성공 때만 보임
+        head.pack_start(self.done_art, False, False, 0)
         self.pack_start(head, False, False, 0)
 
         # ── 진행 현황 타임라인
@@ -542,11 +596,15 @@ class Job(Gtk.Box):
             i, n = self.stage
             if self.explicit_pct is not None:
                 sub = self.explicit_pct / 100.0
-            else:  # IVI ff_all.sh: fastboot 기록 수 / 전체
-                sub = min(self.sub_units / self.total, 1.0) if self.total else 0.0
-            if self.cur and (self.explicit_pct is not None or self.total):
-                self.cur.bar.set_target(sub)  # 단계마다 자기 진행바
-            f = min((i - 1 + sub) / n, 0.97 if self.running else 1.0)
+            else:  # IVI ff_all.sh: fastboot 기록 수 / 전체 · CWC nand: 파일 수 / 전체
+                sub = min(self.sub_units / self.total, 1.0) if self.total else None
+            s, f, step_left, self.left, guess = self.plan.estimate(sub, time.time())
+            if self.cur and self.cur.state == "run" and (sub is not None or step_left is not None):
+                self.cur.bar.set_target(s)  # 단계마다 자기 진행바 (실제 진행, 없으면 지난 기록 대비 시간)
+                left = "" if step_left is None else (" · 곧 끝남" if step_left < 1 else f" · 남음 ~{clock(step_left)}")
+                self.cur.meta.set_text(f"단계 {int(s * 100)}%{' (예상)' if guess else ''}{left}")
+                self.cur.meta.show()
+            f = min(f, 0.97 if self.running else 1.0)
             self.gauge.set_target(f)
             self.pct.set_text(f"{i}/{n} 단계  {int(f * 100)}%")
         elif self.explicit_pct is not None:
@@ -554,6 +612,7 @@ class Job(Gtk.Box):
             if self.cur:
                 self.cur.bar.set_target(f)
             self.gauge.set_target(f)
+            self.left = eta(time.time() - self.start, f)
             self.pct.set_text(f"{int(round(self.explicit_pct))}%")
         elif self.total:
             f = min(self.units / self.total, 0.97 if self.running else 1.0)
@@ -563,6 +622,25 @@ class Job(Gtk.Box):
             self.gauge.pulse_mode()
             self.pct.set_text(f"step {self.counts['steps'] - 1}")
         self.app.sync_job(self)
+
+    def step_text(self):
+        """홈 표 CURRENT STEP 한 줄: 지금 무슨 작업 중인지 (단계 · 입력 대기 · 결과)."""
+        if not self.running:
+            chip = self.chip.get_text()
+            return "완료" if chip == CHIP["ok"] else "중단됨" if chip == CHIP["stop"] else f"실패 · {self.last_fail or '작업 탭 로그 확인'}"
+        if self.waiting:
+            return "입력 대기 · 작업 탭에서 선택"
+        if self.cur and self.cur.state == "run":
+            m = re.match(r"Step (\d+)(?:/(\d+))? · (.+)", self.cur.title.get_text())
+            if m:
+                return f"{m[1]}{'/' + m[2] if m[2] else ''} 단계 · {m[3]} 진행 중"
+            return f"{self.cur.title.get_text()} 진행 중"
+        return "준비 중"
+
+    def pct_text(self):
+        """홈 표 PROGRESS: 숫자 % 만."""
+        m = re.search(r"(\d+)%", self.pct.get_text())
+        return f"{m[1]}%" if m else ("진행 중" if self.running else "—")
 
     def count(self, state, delta=1):
         if state in ("ok", "fail"):
@@ -622,6 +700,7 @@ class Job(Gtk.Box):
         step = re.search(r"\[Step\s*(\d+)(?:\s*/\s*(\d+))?\]", clean(line), re.I)
         if step and step[2]:
             self.stage, self.sub_units, self.explicit_pct = (int(step[1]), int(step[2])), 0, None
+            self.plan.stage(int(step[1]), int(step[2]), time.time())
         elif step and not self.stage:
             step_no = int(step[1])
             if self.total is None or step_no > self.total:
@@ -640,6 +719,8 @@ class Job(Gtk.Box):
             self.finish_cur("ok")
             self.cur = self.add_step(text, "run")
         elif kind in ("ok", "fail"):
+            if kind == "fail":
+                self.last_fail = text  # 실패하면 Terminal 에 이 이유를
             if self.cur:
                 self.finish_cur(kind, text)
             else:
@@ -688,6 +769,7 @@ class Job(Gtk.Box):
                 self.waiting.set("ok")
                 self.count("ok")
                 self.waiting = None
+                self.plan.release(time.time())
                 self.set_chip("run")
             for line in lines:
                 self.handle(line)
@@ -720,6 +802,7 @@ class Job(Gtk.Box):
                 text = re.sub(r"\s*[\[(]\s*[yY]\s*/\s*[nN]\s*[\])]:?", "", text)  # 단계 제목에선 [y/N] 생략
                 kind = "연결 대기" if re.search(r"연결|connect|JTAG", text, re.I) else "입력 대기"  # 케이블·장치 vs 값·선택
                 self.waiting = self.add_step(f"{kind} — {text}", "wait")
+                self.plan.hold(time.time())  # 사람이 입력하는 시간은 단계 예상 시간에서 뺀다
                 self.now.set_text(f"대기: {text}")
                 self.set_chip("wait")
                 self.asked = p.strip()
@@ -807,13 +890,13 @@ class Job(Gtk.Box):
         if not self.running or not self.inbar.get_visible():
             return
         if self.input_secret:
-            shown = "입력 → 비밀번호 (가림)"
+            shown = "입력: 비밀번호 (가림)"
             if key:
                 self.secrets.add(key)
         else:
-            shown = f"입력 → {display or key or 'Enter'}"
+            shown = f"입력: {display or key or 'Enter'}"
             if key and not self.waiting and not display:
-                shown = f"명령 → {key}"
+                shown = f"명령: {key}"
         try:
             self.term.feed_child((key + "\r").encode("utf-8"))
         except GLib.Error as error:
@@ -828,10 +911,16 @@ class Job(Gtk.Box):
         self.hide_inbar()
 
     def tick(self):
+        if self.running and self.stage and not self.app.closing and not self.closed:
+            self.progress()  # 실제 % 가 없는 단계는 시간이 흐르는 대로
         s = int(time.time() - self.start)
         c = self.counts
+        rest = ""
+        if self.running and self.left is not None:
+            rest = (f"left <span foreground='{T['fg']}'>~{clock(self.left)}</span>    "
+                    f"eta <span foreground='{T['fg']}'>{time.strftime('%H:%M', time.localtime(time.time() + self.left))}</span>    ")
         self.stats.set_markup(
-            f"elapsed <span foreground='{T['fg']}'>{s // 60:02d}:{s % 60:02d}</span>    "
+            f"elapsed <span foreground='{T['fg']}'>{s // 60:02d}:{s % 60:02d}</span>    " + rest +
             f"steps <span foreground='{T['fg']}'>{c['steps']}</span>    "
             f"pass <span foreground='{T['green']}'>{c['ok']}</span>    "
             f"fail <span foreground='{T['red'] if c['fail'] else T['fg']}'>{c['fail']}</span>    "
@@ -895,6 +984,11 @@ class Job(Gtk.Box):
                 self.count(wait_state)
             self.waiting = None
         if rc == 0:
+            self.plan.commit(time.time())  # 성공한 실행만 다음 예상 시간에 반영
+            if self.target_version:
+                self.prev_version = installed_versions().get(self.name)  # 이번 작업의 PREV 는 그대로 보이게
+                save_installed(self.name, self.target_version)
+            self.left = 0
             self.finish_cur("ok")
             self.add_step("done", "ok", unit=False)
             self.set_chip("ok")
@@ -912,9 +1006,18 @@ class Job(Gtk.Box):
             self.gauge.set_target(f)
             self.pct.set_text(f"{int(f * 100)}%")
             self.pct.get_style_context().add_class("fail")
+        if rc == 0:
+            self.app.term_log("ok", self.display_name, "DONE", done_text(self.display_name, self.target_version, self.update, self.ended - self.start))
+            if self.update:
+                self.done_art.show()
+                self.app.car_due = True  # 다음 점검 때 바뀐 차량 버전을 다시 읽는다
+        elif rc == 130:
+            self.app.term_log("warn", self.display_name, "STOPPED", "사용자가 중단")
+        else:
+            self.app.term_log("bad", self.display_name, "FAIL", self.last_fail or f"종료 코드 {rc}")
         self.tick()
         self.app.sync_job(self)
-        self.app.refresh_status()
+        self.app.kick()  # 작업이 바꾼 연결(VLAN 설정 · 재부팅 등)을 바로 · 몇 초 뒤까지 다시 점검
         if rc == 0 and not any(job.running for job in self.app.jobs()):
             self.app.ask_next_update(self.name)
 
@@ -934,16 +1037,19 @@ class App(Gtk.Window):
         self.files = {}      # 장비 -> 선택 버전의 실행 파일 경로
         self.version_options = {}
         self.target_versions = {}
-        self.target_labels = {}
-        self.version_buttons = {}
+        self.live_vers = {}
+        self.live_rows = {}
+        self.car, self.car_rows, self.car_busy, self.car_due = {}, [], False, False
+        self.combo_state, self.filling = {}, False
+        self.log_seen, self.log_last = {}, {}
         self.scanning = False
 
         self.hb = Gtk.HeaderBar(show_close_button=True)
         self.hb.set_custom_title(Gtk.Box())  # 가운데 제목 대신 왼쪽 정렬 브랜드
-        brand = Gtk.Box(spacing=8)
-        brand.pack_start(label("root@xp2", "brand", "accent"), False, False, 0)
-        brand.pack_start(label(":~#", "prompt"), False, False, 0)
-        brand.pack_start(label("console", "brand"), False, False, 0)
+        brand = Gtk.Box(spacing=10)
+        if os.path.exists(LOGO):
+            brand.pack_start(Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, 54, -1)), False, False, 0)
+        brand.pack_start(label("XP2 Console", "brand"), False, False, 0)
         self.ver = label("", "brandver")
         brand.pack_start(self.ver, False, False, 6)
         self.hb.pack_start(brand)
@@ -954,7 +1060,11 @@ class App(Gtk.Window):
         self.set_titlebar(self.hb)
 
         outer = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "main")
-        self.add(outer)
+        stage = Gtk.Overlay()  # 시작할 때 같은 창 안에서 42dot 로고 → 서서히 사라짐
+        stage.add(outer)
+        self.add(stage)
+        if os.path.exists(LOGO):
+            stage.add_overlay(self.build_intro())
         # 장비 스캔 중 위에서 내려오는 1px 로딩 바
         self.scanbar = Gauge("thin", "scanbar")
         self.scanrev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=160)
@@ -964,11 +1074,15 @@ class App(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         overlay = Gtk.Overlay()
         overlay.add(root)
-        outer.pack_start(overlay, True, True, 0)
+        split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True)
+        split.pack1(overlay, True, False)
+        split.pack2(self.build_terminal(), False, True)
+        outer.pack_start(split, True, True, 0)
+        GLib.idle_add(lambda: (split.set_position(max(split.get_allocated_height() - 170, 200)), False)[1])  # 아래 약 8줄
         overlay.add_overlay(self.build_dock())
         root.pack_start(self.build_sidebar(), False, False, 0)
-        self.nb = Gtk.Notebook(scrollable=True)
-        self.nb.append_page(self.build_home(), Gtk.Label(label="update"))
+        self.nb = css(Gtk.Notebook(scrollable=True), "mainnb")  # 배경 심볼은 이 영역에만 (Terminal 제외)
+        self.nb.append_page(self.build_home(), Gtk.Label(label="home"))
         self.nb.connect("switch-page", lambda _nb, page, _n: (fade_in(page), GLib.idle_add(lambda: self.update_dock() and False)))
         root.pack_start(self.nb, True, True, 0)
 
@@ -1062,14 +1176,14 @@ class App(Gtk.Window):
             step.set_text(job.now.get_text() or "—")
             elapsed = (job.ended or now) - job.start
             if job.running:
-                left = eta(elapsed, f)
+                left = job.left if job.left is not None else eta(elapsed, f)
                 rest = ("남은 시간 계산 중" if left is None
                         else f"남음 ~{clock(left)} · {time.strftime('%H:%M', time.localtime(now + left))} 완료 예정")
                 times.set_text(f"경과 {clock(elapsed)} · {rest}")
             else:
                 times.set_text(f"{clock(elapsed)} 걸림 · {time.strftime('%H:%M', time.localtime(job.ended))} 종료")
         running = sum(j.running for j in jobs)
-        self.dock_head.set_text(f"// LIVE  {running}개 진행 중" + (f" · {len(jobs) - running}개 끝남" if len(jobs) > running else ""))
+        self.dock_head.set_text(f"LIVE  {running}개 진행 중" + (f" · {len(jobs) - running}개 끝남" if len(jobs) > running else ""))
         page = self.nb.get_nth_page(self.nb.get_current_page())
         typing = isinstance(page, Job) and page.inbar.get_visible()  # 입력 바(비밀번호 등)를 가리지 않게
         self.show_dock(bool(jobs) and not typing)
@@ -1079,8 +1193,9 @@ class App(Gtk.Window):
 
     def build_sidebar(self):
         box = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "sidebar")
-        box.pack_start(label("// UPDATE", "section"), False, False, 0)
         for key, cmd, _go in DEVICES:
+            if key in DEVICE_SECTIONS:
+                box.pack_start(label(DEVICE_SECTIONS[key], "section"), False, False, 0)
             row = css(Gtk.Button(), "row")
             h = Gtk.Box(spacing=10)
             dot = css(Gtk.Box(valign=Gtk.Align.CENTER), "dot")
@@ -1095,12 +1210,12 @@ class App(Gtk.Window):
             self.device_view(key, dot, st, row)  # 원인 문구는 툴팁으로만
             self.buttons.setdefault(key, []).append(row)
         for section, items in MENU:
-            box.pack_start(label(f"// {section}", "section"), False, False, 0)
-            for cmd, title in items:
+            box.pack_start(label(section, "section"), False, False, 0)
+            for cmd, title, text in items:
                 btn = css(Gtk.Button(), "row")
                 h = Gtk.Box(spacing=10)
                 h.pack_start(icon(ICONS[cmd]), False, False, 0)
-                h.pack_start(label(title), False, False, 0)
+                h.pack_start(label(text or title), False, False, 0)
                 btn.add(h)
                 btn.connect("clicked", lambda _b, c=cmd, t=title: self.open_job(t, c))
                 if cmd in GATE:
@@ -1112,53 +1227,68 @@ class App(Gtk.Window):
         return scroll
 
     def build_home(self):
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=28, margin_top=24)
-        top = Gtk.Box(margin_bottom=18)
-        top.pack_start(label("> update", "h1"), False, False, 0)
-        self.homesub = label("", "meta", valign=Gtk.Align.END)
+        """홈: Dashboard (차량 버전 · 타겟 현황) / Updates (장비 · LIVE UPDATES) 두 탭."""
+        self.home_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=200 if animations_on() else 0)
+        top = Gtk.Box(margin=28, margin_top=18, margin_bottom=0)
+        top.pack_start(css(Gtk.StackSwitcher(stack=self.home_stack), "hometabs"), False, False, 0)
+        self.homesub = label("", "meta", valign=Gtk.Align.CENTER)
         top.pack_end(self.homesub, False, False, 0)
-        page.pack_start(top, False, False, 0)
+        home = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        home.pack_start(top, False, False, 0)
+        home.pack_start(self.home_stack, True, True, 0)
+        for name, title, page in (("dash", "Dashboard", self.build_dash()), ("updates", "Updates", self.build_updates())):
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroll.add(page)
+            self.home_stack.add_titled(scroll, name, title)
+        return home
 
-        def cols(*cells):  # 고정 폭 열 — 표처럼 정렬
-            h = Gtk.Box(spacing=0)
-            for w, widget, expand in cells:
-                if w:
-                    widget.set_size_request(w, -1)
-                h.pack_start(widget, expand, expand, 0)
-            return h
-        page.pack_start(css(cols((22, label(""), False), (90, label("DEVICE"), False), (150, label("STATE"), False),
-                                 (0, label("DETAIL"), True), (150, label("TARGET VERSION"), False)), "thead"), False, False, 0)
+    def build_dash(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=28, margin_top=8)
+        top = Gtk.Box(spacing=14)
+        top.pack_start(label("VEHICLE", "section"), False, False, 0)
+        self.car_meta = label("차량 연결 안 됨", "meta", valign=Gtk.Align.END)
+        self.car_meta.set_margin_bottom(6)
+        top.pack_start(self.car_meta, False, False, 0)
+        page.pack_start(top, False, False, 0)
+        page.pack_start(css(cols((160, label("ECU"), False), (220, label("VEHICLE VER"), False),
+                                 (220, label("TARGET VER"), False), (0, label("STATUS"), True)), "thead"), False, False, 0)
+        self.dash_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.pack_start(self.dash_rows, False, False, 0)
+        self.render_dash()
+        return page
+
+    def render_dash(self):
+        """ECU 한 줄씩: 차량에서 읽은 버전 · 고른 타겟 · 같은지."""
+        for child in self.dash_rows.get_children():
+            child.destroy()
+        for name, ver, _src in self.car_rows or [(n, None, "") for n in DASH_DEV]:
+            tgt = self.target_versions.get(DASH_DEV.get(name))
+            word, state = dash_state(ver, tgt, bool(self.car_rows))
+            cur = label(short_ver(ver), "carver") if ver else label("응답 없음" if self.car_rows else "—", "hint")
+            row = cols((160, label(name, "key"), False), (220, cur, False),
+                       (220, label(display_version(tgt) if tgt else "—", "targetver"), False),
+                       (0, css(label(word), "st", *([state] if state else [])), True))
+            self.dash_rows.pack_start(css(row, "trow"), False, False, 0)
+        self.dash_rows.show_all()
+
+    def build_updates(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=28, margin_top=8)
+        page.pack_start(label("LIVE UPDATES", "section"), False, False, 0)
+        page.pack_start(css(cols((70, label("DEVICE"), False), (130, label("STATE"), False),
+                                 (110, label("PREV VER"), False), (150, label("TARGET VER"), False),
+                                 (270, label("PROGRESS"), False), (0, label("CURRENT STEP"), True),
+                                 (220, label("LAST COMMAND / INPUT"), False), (90, label(""), False)), "thead"), False, False, 0)
         for key, cmd, go_text in DEVICES:
             versions = self.get_versions(key)
             self.target_versions.setdefault(key, versions[-1] if versions else None)
-            dot = css(Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.START), "dot")
-            st = css(Gtk.Label(label="···", xalign=0), "st")
-            hint = label("", "hint")
-            hint.set_ellipsize(Pango.EllipsizeMode.END)
-            target = css(Gtk.Button(label=f"TARGET  {display_version(self.target_versions[key])}"), "act", "targetver")
-            target.connect("clicked", lambda _b, k=key: self.choose_version(k))
-            go = css(Gtk.Button(label=go_text), "act")
+            go = css(Gtk.Button(label=go_text, valign=Gtk.Align.CENTER), "act")  # 고른 TARGET VER 로 바로 시작 (확인 창 한 번)
             go.connect("clicked", lambda _b, c=cmd, k=key: self.open_job(k, c))
-            cell = Gtk.Box()  # 고정 폭 칸 안에 6px 점 — 점 자체가 늘어나지 않게
-            cell.pack_start(dot, False, False, 0)
-            row = cols((22, cell, False), (90, label(device_name(key), "key"), False), (150, st, False), (0, hint, True),
-                       (150, target, False), (0, go, False))
-            page.pack_start(css(row, "trow"), False, False, 0)
-            self.device_view(key, dot, st, hint)
             self.buttons.setdefault(key, []).append(go)
-            self.version_buttons[key] = target
-            self.target_labels[key] = target
-
-        page.pack_start(label("// LIVE UPDATES", "section"), False, False, 0)
-        page.pack_start(css(cols((70, label("DEVICE"), False), (130, label("STATE"), False),
-                                 (290, label("PROGRESS"), False), (0, label("CURRENT STEP"), True),
-                                 (276, label("LAST COMMAND / INPUT"), False)), "thead"), False, False, 0)
-        for key, _, _ in DEVICES:
             status = css(Gtk.Label(label="IDLE", xalign=0), "state", "info")
             gauge = Gauge("thin", "run")
             gauge.set_size_request(120, -1)
             pct = label("—", "livepct", xalign=1)
-            pct.set_width_chars(13)
+            pct.set_width_chars(6)
             progress = Gtk.Box(spacing=8, margin_end=20)
             progress.pack_start(gauge, True, True, 0)
             progress.pack_end(pct, False, False, 0)
@@ -1167,15 +1297,162 @@ class App(Gtk.Window):
             command = label("—", "livecommand")
             command.set_margin_start(16)
             command.set_ellipsize(Pango.EllipsizeMode.END)
+            prev = label("—", "hint")
+            tgt = css(Gtk.ComboBoxText(valign=Gtk.Align.CENTER, margin_end=16), "targetcombo")  # 누르면 바로 버전 목록
+            tgt.connect("changed", self.on_target, key)
             row = cols((70, label(device_name(key), "key"), False), (130, status, False),
-                       (270, progress, False), (0, current, True), (276, command, False))
-            page.pack_start(css(row, "trow"), False, False, 0)
+                       (110, prev, False), (150, tgt, False),
+                       (270, progress, False), (0, current, True), (220, command, False), (90, go, False))
+            page.pack_start(css(row, "trow", "liverow"), False, False, 0)
+            self.live_rows[key] = row
             self.live_views[key] = (status, gauge, pct, current, command)
+            self.live_vers[key] = (prev, tgt)
+            self.live_ver(key)
         return page
+
+    def fill_target(self, key, version, locked):
+        """TARGET VER 드롭다운 — 목록 · 선택이 바뀔 때만 다시 채움 (열려 있는 목록이 닫히지 않게)."""
+        combo = self.live_vers[key][1]
+        versions = list(self.get_versions(key))
+        if version and version not in versions:
+            versions.append(version)
+        want = (tuple(versions), version, locked)
+        if self.combo_state.get(key) == want:
+            return
+        self.combo_state[key] = want
+        self.filling = True
+        combo.remove_all()
+        for v in versions:
+            combo.append(v, display_version(v))
+        combo.set_active_id(version)
+        self.filling = False
+        combo.set_sensitive(bool(versions) and not locked)  # 작업 중엔 그 작업의 버전으로 고정
+        combo.set_tooltip_text("작업 중에는 바꿀 수 없음" if locked else "업데이트할 버전 선택")
+
+    def on_target(self, combo, key):
+        if self.filling or not combo.get_active_id():
+            return
+        self.target_versions[key] = combo.get_active_id()
+        vers, _, locked = self.combo_state.get(key, ((), None, False))
+        self.combo_state[key] = (vers, self.target_versions[key], locked)
+        self.render_dash()
+
+    def fetch_car(self):
+        if self.closing or self.car_busy:
+            return False
+        if any(j.running and j.update for j in self.jobs()):  # 업데이트 중엔 진단 요청을 보내지 않는다
+            self.car_due = True
+            return False
+        self.car_busy, self.car_due = True, False
+        self.car_meta.set_text("읽는 중")
+        try:
+            proc = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE).spawnv([CLI, "carver"])
+        except GLib.Error:
+            self.car_busy = False
+            return False
+        proc.communicate_utf8_async(None, None, self.on_car)
+        return False
+
+    def on_car(self, proc, res):
+        self.car_busy = False
+        if self.closing:
+            return
+        try:
+            out = proc.communicate_utf8_finish(res)[1]
+        except GLib.Error:
+            out = ""
+        self.show_car(parse_car(out))
+
+    def show_car(self, rows):
+        self.car_rows = rows
+        self.car = {name: ver for name, ver, _ in rows if ver}
+        self.render_dash()
+        miss = [name for name, ver, _ in rows if not ver]
+        if rows:
+            self.car_meta.set_text(f"{len(self.car)}/{len(rows)} 읽음 · {time.strftime('%H:%M:%S')}")
+            self.term_log("ok" if not miss else "warn", "Vehicle", "READ",
+                          f"차량 버전 {len(self.car)}/{len(rows)} 읽음" + (f" · 응답 없음: {', '.join(miss)}" if miss else ""))
+        else:
+            self.car_meta.set_text("차량 연결 안 됨" if self.dev_state.get("NET", ("",))[0] != "ok" else "버전 읽기 실패")
+        for key, _, _ in DEVICES:
+            job = self.live_jobs.get(key)
+            if not (job and job.running):
+                self.live_ver(key)
+
+    def build_intro(self):
+        ms = 600 if animations_on() else 0
+        rev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=ms, reveal_child=True)
+        cover = css(Gtk.EventBox(), "splash")  # 아래 화면 클릭도 막음 (사라질 때까지)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        box.pack_start(Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(LOGO, 260, -1)), False, False, 0)
+        box.pack_start(label("XP2 Console", "meta", "introsub"), False, False, 0)
+        cover.add(box)
+        rev.add(cover)
+        GLib.timeout_add(1200, lambda: rev.set_reveal_child(False) and False)
+        GLib.timeout_add(1200 + ms + 100, lambda: rev.destroy() and False)
+        return rev
+
+    def log_status(self, seen):
+        """Terminal 에 상태 변화만 — 두 번 연속 같은 상태일 때만 (핑 한 번 흔들림 무시),
+        같은 이유는 한 줄로 묶음 (랜 없음이면 장비마다 쓰지 않고 한 번), 첫 점검은 막힌 것만."""
+        groups = {}
+        for key, (state, val, why) in seen.items():
+            name, word, msg = status_text(key, state, val, why)
+            if state == "ok":
+                msg = "연결됨"  # 정상은 이유가 제각각이라 묶이게 한 단어로
+            stable = self.log_seen.get(key) == (word, msg)
+            self.log_seen[key] = (word, msg)
+            if key not in self.log_last:
+                self.log_last[key] = (word, msg)
+                if not blocked(state):
+                    continue
+            elif self.log_last[key] == (word, msg) or not stable:
+                continue
+            self.log_last[key] = (word, msg)
+            groups.setdefault((state, word, msg), []).append(name)
+        for (state, word, msg), names in groups.items():
+            self.term_log(state, " · ".join(names), word, msg)
+
+    # ── 아래 Terminal 탭: 연결 상태 변화 · 작업 결과를 터미널처럼 한 줄씩
+    def build_terminal(self):
+        tabs = Gtk.Notebook()
+        self.term_view = css(Gtk.TextView(editable=False, cursor_visible=False, monospace=True, left_margin=12, top_margin=6), "console", "termlog")
+        self.term_buf = self.term_view.get_buffer()
+        self.term_end = self.term_buf.create_mark(None, self.term_buf.get_end_iter(), False)  # 끝을 따라가는 표시
+        for tag, color in (("ok", T["green"]), ("warn", T["amber"]), ("bad", T["red"]), ("off", T["red"]), ("dim", T["mutedfg"]), ("info", T["fg2"])):
+            self.term_buf.create_tag(tag, foreground=color)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+        scroll.add(self.term_view)
+        tabs.append_page(scroll, Gtk.Label(label="Terminal"))
+        return tabs
+
+    def term_log(self, state, name, word, msg):
+        buf = self.term_buf
+        end = buf.get_end_iter()
+        buf.insert_with_tags_by_name(end, time.strftime("[%H:%M:%S] "), "dim")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{name:<26}{word:<9}", state if state in ("ok", "warn", "bad", "off") else "info")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{msg}\n", "info")
+        while buf.get_line_count() > 500:  # 오래된 줄은 버린다
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_line(1))
+        if self.term_view.get_realized():  # 화면에 그려지기 전엔 스크롤하지 않는다 (GTK 경고)
+            self.term_view.scroll_mark_onscreen(self.term_end)
 
     # ── 장비 인식 (xp2console status-kv) ───────────────────────
     def jobs(self):
         return [p for p in self.nb.get_children() if isinstance(p, Job)]
+
+    def live_ver(self, key, job=None):
+        """LIVE UPDATES 의 PREV / TARGET VER — 작업 중이면 그 작업 기준, 아니면 선택된 타겟."""
+        if key not in self.live_vers:
+            return
+        prev, tgt = self.live_vers[key]
+        if job:
+            p, t = job.prev_version, job.target_version
+        else:
+            car = self.car.get(CAR_KEYS.get(key))
+            p, t = short_ver(car) if car else installed_versions().get(key), self.target_versions.get(key)
+        prev.set_text(display_version(p))
+        self.fill_target(key, t, bool(job and job.running))
 
     def sync_job(self, job):
         """작업 탭의 최신 진행/입력을 홈 현황 표 · 오른쪽 아래 패널에 즉시 반영."""
@@ -1183,6 +1460,7 @@ class App(Gtk.Window):
         if job.name not in self.live_views or self.live_jobs.get(job.name) is not job:
             return  # 홈 현황 표는 업데이트 장비만 — 도구(Ping · Version Check · SDV)는 작업 탭에만
         status, gauge, pct, current, command = self.live_views[job.name]
+        self.live_ver(job.name, job)
         text = job.chip.get_text()
         state = ("ok" if text == CHIP["ok"] else "fail" if text.startswith("FAILED")
                  else "wait" if text == CHIP["wait"] else "stop" if text == CHIP["stop"] else "run")
@@ -1192,8 +1470,14 @@ class App(Gtk.Window):
             gauge.pulse_mode()
         else:
             gauge.set_target(job.gauge.target)
-        pct.set_text(job.pct.get_text() or "—")
-        current.set_text(job.now.get_text() or "—")
+        pct.set_text(job.pct_text())
+        now = job.step_text()
+        if job.running:  # 진행 중: 막대 · 배경 / 끝남: 회색 막대 · LAST 시각
+            current.set_text(now)
+        else:
+            current.set_text(f"LAST {time.strftime('%H:%M', time.localtime(job.ended or time.time()))} · {now}")
+        if job.name in self.live_rows:
+            restyle(self.live_rows[job.name], "liverun" if job.running else "livelast", ("liverun", "livelast"))
         command.set_text(job.last_input)
         command.set_tooltip_text(job.last_input)
 
@@ -1205,28 +1489,8 @@ class App(Gtk.Window):
     def rescan(self, *_):
         self.version_options.clear()
         self.refresh_status(force=True)
-
-    def choose_version(self, device):
-        versions = self.get_versions(device, refresh=True)
-        if not versions:
-            return
-        dialog = Gtk.Dialog(title=f"{device_name(device)} 업데이트 버전", transient_for=self, modal=True)
-        dialog.add_buttons("취소", Gtk.ResponseType.CANCEL, "적용", Gtk.ResponseType.OK)
-        content = dialog.get_content_area()
-        content.set_border_width(18)
-        content.set_spacing(12)
-        content.pack_start(label("업데이트에 사용할 대상 버전을 선택하세요."), False, False, 0)
-        combo = Gtk.ComboBoxText()
-        for version in versions:
-            combo.append_text(display_version(version))
-        current = self.target_versions.get(device)
-        combo.set_active(versions.index(current) if current in versions else len(versions) - 1)
-        content.pack_start(combo, False, False, 0)
-        dialog.show_all()
-        if dialog.run() == Gtk.ResponseType.OK:
-            self.target_versions[device] = versions[combo.get_active()]
-            self.target_labels[device].set_label(f"TARGET  {display_version(self.target_versions[device])}")
-        dialog.destroy()
+        if self.dev_state.get("NET", ("",))[0] == "ok":
+            self.fetch_car()
 
     # ── 실시간 연결 감지: USB·LAN·시리얼 꽂기/뽑기(udev) · 링크/경로 변화(ip monitor) → 바로 다시 점검
     def watch(self):
@@ -1252,8 +1516,8 @@ class App(Gtk.Window):
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
 
     def kick(self):
-        """이벤트 묶음마다 0.4초 · 2초 · 5초 뒤 점검 — adb·fastboot 는 USB 인식보다 늦게 준비된다."""
-        for ms in (400, 2000, 5000):
+        """이벤트 묶음마다 0.4 · 2 · 5 · 10 · 20초 뒤 점검 — adb · fastboot · VLAN 뒤 차량 응답은 늦게 준비된다."""
+        for ms in (400, 2000, 5000, 10000, 20000):
             if ms not in self.kicks:
                 self.kicks.add(ms)
                 GLib.timeout_add(ms, self.kicked, ms)
@@ -1317,6 +1581,8 @@ class App(Gtk.Window):
             return
         sw = "—"
         received_status = False
+        seen = {}
+        net_before = self.dev_state.get("NET", ("",))[0]
         for line in (out or "").splitlines():
             fields = line.split("\t", 3)
             if len(fields) < 3:
@@ -1339,9 +1605,17 @@ class App(Gtk.Window):
                 else:
                     hint.set_tooltip_text(f"{key} · {val} — {why}" if why else f"{key} · {val}")
             self.dev_state[key] = (state, val, why)
+            if key in STATUS_NAMES:
+                seen[key] = (state, val, why)
             for b in self.buttons.get(key, []):
-                b.set_sensitive(not blocked(state))  # 도구 없음 · 장비 미연결이면 실행 안 함 (warn 은 허용)
+                restyle(b, "blocked" if blocked(state) else None, ("blocked",))  # 흐리게만 — 누르면 이유를 알려 준다 (open_job)
                 b.set_tooltip_text(f"실행 불가 — {why or val}" if blocked(state) else f"{key} · {val} — {why}" if why else f"{key} · {val}")
+        self.log_status(seen)
+        net = self.dev_state.get("NET", ("",))[0]
+        if net == "ok" and (net_before != "ok" or self.car_due):
+            self.fetch_car()  # OBD 로 차량이 막 잡혔을 때 (또는 업데이트 끝나 미뤄 둔 것)
+        elif net != "ok" and net_before == "ok":
+            self.show_car([])
         if not received_status:
             self.sb_right.set_text("status check failed: invalid response")
             return
@@ -1349,8 +1623,9 @@ class App(Gtk.Window):
             versions = self.get_versions(key)
             if self.target_versions.get(key) is None and versions:
                 self.target_versions[key] = versions[-1]
-                self.target_labels[key].set_label(f"TARGET  {display_version(versions[-1])}")
-            self.version_buttons[key].set_sensitive(bool(versions))
+            job = self.live_jobs.get(key)
+            self.live_ver(key, job if job and job.running else None)  # 버전 폴더가 바뀌면 드롭다운도
+        self.render_dash()
         now = time.strftime("%H:%M:%S")
         self.ver.set_text(f"sw {sw}")
         self.homesub.set_text(f"scan {now}")
@@ -1449,6 +1724,7 @@ class App(Gtk.Window):
         d.destroy()
         if response == Gtk.ResponseType.OK:
             self.nb.set_current_page(0)
+            self.home_stack.set_visible_child_name("updates")
 
     def alert(self, title, msg):
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
@@ -1497,6 +1773,86 @@ def usb_busy(jobs):
     return any(j.running and j.name == "IVI" for j in jobs)  # fastboot 점검만 IVI 플래시와 USB 를 다툰다
 
 
+STATUS_NAMES = {"AD": "AD Update", "IVI": "IVI Update", "CWC": "CWC Update", "MCU": "T32 Update",
+                "NET": "Version Check · Ping", "SDV": "Console", "NAV": "Navigation", "PCAT": "IVI Restore"}
+
+
+def status_text(key, state, val, why):
+    """Terminal 한 줄: (이름, READY · PARTIAL · FAIL · NO FILE, 이유)"""
+    word = {"ok": "READY", "warn": "PARTIAL", "off": "NO FILE"}.get(state, "FAIL")
+    return STATUS_NAMES.get(key, key), word, why or val
+
+
+ANIM = """
+* { transition-duration: 180ms; transition-timing-function: ease-out; }
+@keyframes appear { from { opacity: 0; } to { opacity: 1; } }
+@keyframes breathe { from { opacity: 1; } to { opacity: 0.4; } }
+@keyframes glow { from { opacity: 1; } to { opacity: 0.75; } }
+@keyframes rise { from { opacity: 0; letter-spacing: 6px; } to { opacity: 1; letter-spacing: 0px; } }
+.row, .trow, .step, .dockrow, .section, .thead, .h1, .jobhead, .inbar, tooltip { animation: appear 320ms ease-out; }
+.doneart { animation: rise 700ms ease-out; }
+.introsub { animation: appear 900ms ease-out; }
+.state.run, .state.wait, .tag.run, .tag.wait, .dot.warn, .inq { animation: breathe 900ms ease-in-out infinite alternate; }
+.liverow.liverun { animation: glow 1400ms ease-in-out infinite alternate; }  /* 행 전체라 약하게 */
+.dot.bad, .st.bad { animation: breathe 1100ms ease-in-out 3 alternate; }
+.state.ok, .state.fail, .tag.ok, .tag.fail, .st.ok, .dot.ok, .pct, .targetver { animation: appear 400ms ease-out; }
+"""
+
+DONE_ART = r""" ____   ___  _   _ _____
+|  _ \ / _ \| \ | | ____|
+| | | | | | |  \| |  _|
+| |_| | |_| | |\  | |___
+|____/ \___/|_| \_|_____|"""
+
+
+DASH_DEV = {"AD Main": "AD", "AD Sub": "AD", "IVI": "IVI", "CWC": "CWC", "XVC": "MCU"}  # 대시보드 ECU → 타겟을 고르는 장비
+
+
+def cols(*cells):
+    """고정 폭 열 — 표처럼 정렬. (폭, 위젯, 늘어남)"""
+    h = Gtk.Box(spacing=0)
+    for w, widget, expand in cells:
+        if w:
+            widget.set_size_request(w, -1)
+        h.pack_start(widget, expand, expand, 0)
+    return h
+
+
+def dash_state(cur, tgt, connected):
+    """(상태 글자, 색 클래스): 차량 버전과 타겟이 같으면 최신."""
+    if not cur:
+        return ("응답 없음", "bad") if connected else ("차량 연결 안 됨", None)
+    if not tgt:
+        return "타겟 없음", None
+    same = short_ver(cur).lstrip("vV") == str(tgt).lstrip("vV")
+    return ("최신", "ok") if same else ("업데이트 필요", "warn")
+
+
+CAR_KEYS = {"AD": "AD Main", "IVI": "IVI", "CWC": "CWC", "MCU": "XVC"}  # LIVE PREV VER ← 차량에서 읽은 이름
+
+
+def parse_car(out):
+    """xp2console carver 출력(이름\t버전\t읽은 곳) → [(이름, 버전 또는 None, 읽은 곳)]"""
+    rows = []
+    for line in (out or "").splitlines():
+        f = line.split("\t")
+        if len(f) == 3 and f[0]:
+            rows.append(({"VC": "XVC"}.get(f[0], f[0]), f[1] or None, f[2]))  # vcheck 의 VC = T32 의 XVC
+    return rows
+
+
+def short_ver(v):
+    """26CA_NE1PEX.v0.6.3-rc11 → v0.6.3-rc11 (앞의 차종 접두어는 칸이 좁아 뺌)"""
+    m = re.search(r"\.(v\d\S*)$", v or "")
+    return m.group(1) if m else v
+
+
+def done_text(name, version, update, sec):
+    """Terminal 완료 한 줄: 무엇을 · 어떤 버전으로 · 얼마나 걸려 끝냈는지."""
+    what = f"{name} 업데이트 완료" if update else f"{name} 완료"
+    return f"{what}{f' ({display_version(version)})' if version else ''} · {clock(sec)} 걸림"
+
+
 def blocked(state):
     return state in ("off", "bad")
 
@@ -1524,7 +1880,7 @@ def mask(text, secrets):
 def main():
     GLib.set_prgname("xp2console")  # .desktop 의 StartupWMClass 와 일치 → 독에 전용 아이콘
     prov = Gtk.CssProvider()
-    prov.load_from_data(CSS.encode())
+    prov.load_from_data((CSS + (ANIM if animations_on() else "")).encode())  # '애니메이션 줄이기' 면 효과 없음
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
     App().show_all()

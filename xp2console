@@ -47,47 +47,80 @@ NAV_IP=10.0.14.0:5555
 NAV_APK=${NAV_APK:-navi42-*.apk}   # 예: navi42-real-release-3.3.2-rc18.apk — 버전이 바뀌어도 찾고, 여러 개면 최근 파일부터
 nav_up(){ timeout 1 bash -c "</dev/tcp/${NAV_IP%:*}/${NAV_IP#*:}" 2>/dev/null; }
 nav_apks(){ find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 -type f -iname "$NAV_APK" -not -path '*/.*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2- | head -9; }
+# IVI 복구(PCAT): 이미지 폴더(0~3 하위 폴더) 또는 압축(*PCAT*.tgz)
+# AP 패키지 · AD 폴더는 빼고 찾는다 — AD(SA8650) 패키지에도 PCAT_BIN_DIR 이 있어 IVI 에 쓰면 안 된다
+PCAT_SKIP=(\( -path "$AP_BASE" -o -name '.*' -o -iname AD \) -prune -o)
+# pcat_roots: prog_firehose_ddr.elf 가 있는 곳의 PCAT 최상위 (단계 폴더 '0_…' 안이면 그 위)
+pcat_roots(){ local f d; find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 8 "${PCAT_SKIP[@]}" -type f -name prog_firehose_ddr.elf -print 2>/dev/null |
+ while read -r f; do d=${f%/*}; [[ ${d##*/} =~ ^[0-9]+_ ]] && d=${d%/*}; echo "$d"; done | sort -u | head -9; }
+pcat_tgz(){ find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 "${PCAT_SKIP[@]}" -type f -iname '*PCAT*.tgz' -print 2>/dev/null | head -9; }
+# pcat_role <폴더>: prov · cdt · sail · ufs — 폴더 이름이 먼저, 없으면 파일 내용(provision xml · SAIL_ 라벨 · cdt 라벨)
+pcat_role(){
+ local d=$1 x n=0 sail=0 b=${1##*/}
+ case ${b^^} in *PROVISION*) echo prov; return;; *UFS_FUSING*) echo ufs; return;; *SAIL*|*NOR*) echo sail; return;; *CDT*) echo cdt; return;; esac
+ compgen -G "$d/provision*.xml" >/dev/null && { echo prov; return; }
+ for x in "$d"/rawprogram*.xml; do [[ -f $x ]] || continue; n=$((n + 1)); grep -q 'label="SAIL_' "$x" && sail=$((sail + 1)); done
+ ((n)) || return 1
+ ((sail == n)) && { echo sail; return; }
+ ((n <= 2)) && grep -qi 'label="cdt"' "$d"/rawprogram*.xml && { echo cdt; return; }
+ echo ufs
+}
+# pcat_map <최상위>: '역할<TAB>폴더' — 최상위와 그 아래 2단계에서 역할마다 첫 폴더
+pcat_map(){ local d r; declare -A seen
+ while read -r d; do r=$(pcat_role "$d") || continue; [[ -n ${seen[$r]:-} ]] && continue; seen[$r]=1; printf '%s\t%s\n' "$r" "$d"; done < <(find "$1" -maxdepth 2 -type d 2>/dev/null | sort)
+}
 obd_lan(){ local n; for n in /sys/class/net/en*; do [[ $(cat "$n/carrier" 2>/dev/null) == 1 ]] && { echo "${n##*/}"; return 0; }; done; return 1; }
 
 # 장비별 연결 인식 → 업데이트 준비 여부 (읽기 전용 점검만)
 status(){
- local usb fb m=0 s=0 c=0 nv=0 pm ps pc pn a h l ivi_adb= cwc_adb=
- probe 10.0.11.0 & pm=$!; probe 10.0.12.0 & ps=$!; probe 10.0.0.61 & pc=$!; nav_up & pn=$!
+ local usb fb m=0 s=0 c=0 nv=0 pv=0 pm ps pc pn pp a h l ivi_adb= cwc_adb=
+ probe 10.0.11.0 & pm=$!; probe 10.0.12.0 & ps=$!; probe 10.0.0.61 & pc=$!; nav_up & pn=$!; probe 10.0.13.0 & pp=$!
  usb=$(lsusb 2>/dev/null)
  [[ -z ${LIGHT:-} ]] && fb=$(timeout 2 fastboot devices 2>/dev/null)
- wait $pm && m=1; wait $ps && s=1; wait $pc && c=1; wait $pn && nv=1
+ wait $pm && m=1; wait $ps && s=1; wait $pc && c=1; wait $pn && nv=1; wait $pp && pv=1
  # LIGHT=1(IVI 플래시 중): fastboot devices 가 플래시와 USB 를 다툴 수 있어 건너뛰고 IVI 줄은 내보내지 않는다 (직전 상태 유지)
  # adb devices 는 adb 서버에 묻기만 해서 플래시를 건드리지 않는다 — CWC 는 IVI 업데이트 중에도 계속 인식
  for a in $(timeout 2 adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/{print $1}'); do   # IVI·CWC 둘 다 adb — hostname 으로 구분
   h=$(timeout 2 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r')
   if [[ $h == *cwc-c* ]]; then cwc_adb=$a; else ivi_adb=$a; fi
  done
- if [[ -z $AD_TOOL ]]; then dot off AD 'No Tool' 'flash_tool 없음'
- elif ((m && s)); then dot ok AD Ready 'Main 10.0.11.0 · Sub 10.0.12.0'
- elif ((m)); then dot warn AD 'Main Ready · Sub Failed' 'SSH 10.0.12.0 응답 없음'
- elif ((s)); then dot warn AD 'Sub Ready · Main Failed' 'SSH 10.0.11.0 응답 없음'
- elif l=$(obd_lan) && [[ $(vlan_dev) != *.129 && $(vlan_dev) != vlan129 ]]; then dot warn AD 'VLAN 필요' "유선 랜 $l 연결됨 · 시작하면 VLAN 129 자동 설정"
- else dot bad AD Failed 'SSH Main/Sub 응답 없음'; fi
+ local vd lan; vd=$(vlan_dev); lan=$(obd_lan)
+ # nofx <대상>: 차량 네트워크로 안 잡힐 때의 원인 한 마디 (랜 · VLAN · 응답 순)
+ nofx(){ if [[ -z $lan ]]; then echo 'OBD 케이블 연결 필요'
+  elif [[ $vd != *.129 && $vd != vlan129 ]]; then echo 'VLAN 설정 필요'
+  else echo "$1 응답 없음 · 차량 전원 확인"; fi; }
+ if [[ -z $AD_TOOL ]]; then dot off AD 'No Tool' '업데이트 파일 없음'
+ elif ((m && s)); then dot ok AD Ready '연결됨'
+ elif ((m)); then dot warn AD 'Main Ready · Sub Failed' 'Sub 응답 없음 · Main만 가능'
+ elif ((s)); then dot warn AD 'Sub Ready · Main Failed' 'Main 응답 없음 · Sub만 가능'
+ elif [[ -n $lan && $vd != *.129 && $vd != vlan129 ]]; then dot warn AD 'VLAN 필요' 'VLAN 없음 · 시작 시 자동 설정'
+ else dot bad AD Failed "$(nofx AD)"; fi
  # NET: 차량 네트워크 — Version Check 가 쓰는 경로
- if ((m || s || c)); then dot ok NET Vehicle '차량 응답 있음'
- elif l=$(obd_lan); then dot warn NET 'LAN only' "유선 랜 $l 링크만 있음 · 차량 응답 없음 (IG · VLAN 확인)"
- else dot bad NET 'No LAN' '차량 유선(OBD) 랜이 연결되어 있지 않습니다'; fi
+ if ((m || s || c)); then dot ok NET Vehicle '차량 연결됨'
+ elif [[ -n $lan ]]; then dot warn NET 'LAN only' "$(nofx 차량)"
+ else dot bad NET 'No LAN' "$(nofx 차량)"; fi
  # SDV: SDV Console 은 AD Main 에 SSH 로 붙는다
- if ((nv)); then dot ok NAV Ready "IVI adb $NAV_IP 응답"; else dot bad NAV Failed "IVI adb $NAV_IP 응답 없음 (OBD · IVI 부팅 확인)"; fi
- if ((m)); then dot ok SDV Ready 'AD Main 10.0.11.0 SSH 응답'; else dot bad SDV Failed 'AD Main 10.0.11.0 SSH 응답 없음'; fi
+ if [[ -z $(pcat_roots)$(pcat_tgz) ]]; then dot off PCAT 'No Image' 'PCAT 이미지 없음'
+ elif ivi_edl; then dot ok PCAT Ready 'EDL 모드 연결됨'
+ elif [[ -n $ivi_adb ]]; then dot warn PCAT 'adb Ready' 'USB 연결됨 · 시작 시 EDL 전환'
+ elif ((pv)); then dot warn PCAT 'SSH Ready' 'SSH 연결됨 · 시작 시 EDL 전환'
+ else dot bad PCAT Failed 'IVI 연결 없음 · DIP 3번 ON 후 전원 켜기'; fi
+ if ((nv)); then dot ok NAV Ready '연결됨'; elif ((m || s || c)); then dot bad NAV Failed 'IVI 응답 없음 · 부팅 대기'
+ else dot bad NAV Failed "$(nofx IVI)"; fi
+ if ((m)); then dot ok SDV Ready '연결됨'; else dot bad SDV Failed "$(nofx AD)"; fi
  if [[ -n ${LIGHT:-} ]]; then :
- elif [[ -z $IVI_SCRIPT ]]; then dot off IVI 'No Tool' 'ff_all.sh 없음'
- elif [[ -n $fb ]]; then dot ok IVI Ready "fastboot $(awk 'NR==1{print $1}' <<<"$fb")"
- elif [[ -n $ivi_adb ]]; then dot ok IVI Ready "adb $ivi_adb · 시작 시 부트로더 전환"
- else dot bad IVI Failed 'adb · fastboot 장치 없음'; fi
- if [[ -z $CWC_TOOL ]]; then dot off CWC 'No Tool' 'flash_full_image.sh 없음'
- elif [[ -n $cwc_adb ]]; then dot ok CWC Ready "adb $cwc_adb (cwc-c)"
- elif grep -qiE '05c6:9008' <<<"$usb"; then dot ok CWC Ready 'USB QDL 05c6:9008 (EDL 모드)'
- elif ((c)); then dot warn CWC 'SSH Ready' 'SSH 10.0.0.61 응답 · 시작하면 SSH emmc 자동 (nand는 USB)'
- else dot bad CWC Failed 'adb · QDL 장치 없음'; fi
- if [[ ! -x $T32_BIN/t32marm64 ]]; then dot off MCU 'No Tool' 't32marm64 없음'
- elif grep -qi ' 0897:' <<<"$usb"; then if pgrep -x t32marm >/dev/null; then dot ok MCU Ready 'Lauterbach USB · PowerView 실행 중'; else dot ok MCU Ready 'Lauterbach USB'; fi
- else l=$(t32_seen); dot bad MCU Failed "Lauterbach USB 없음 — 디버거 전원 · USB 케이블 확인${l:+ (마지막 인식 $l)}"; fi
+ elif [[ -z $IVI_SCRIPT ]]; then dot off IVI 'No Tool' '업데이트 파일 없음'
+ elif [[ -n $fb ]]; then dot ok IVI Ready 'fastboot 연결됨'
+ elif [[ -n $ivi_adb ]]; then dot ok IVI Ready 'USB 연결됨'
+ else dot bad IVI Failed 'IVI USB 연결 필요'; fi
+ if [[ -z $CWC_TOOL ]]; then dot off CWC 'No Tool' '업데이트 파일 없음'
+ elif [[ -n $cwc_adb ]]; then dot ok CWC Ready 'USB 연결됨'
+ elif cwc_edl; then dot ok CWC Ready 'EDL 모드 연결됨'
+ elif ((c)); then dot warn CWC 'SSH Ready' 'USB 없음 · 네트워크로 eMMC만 가능'
+ else dot bad CWC Failed 'CWC USB 또는 OBD 연결 필요'; fi
+ if [[ ! -x $T32_BIN/t32marm64 ]]; then dot off MCU 'No Tool' 'T32 프로그램 없음'
+ elif grep -qi ' 0897:' <<<"$usb"; then if pgrep -x t32marm >/dev/null; then dot ok MCU Ready 'Lauterbach 연결됨 · PowerView 실행 중'; else dot ok MCU Ready 'Lauterbach 연결됨'; fi
+ else l=$(t32_seen); dot bad MCU Failed "Lauterbach 연결 필요${l:+ · 마지막 인식 $l}"; fi
 }
 
 header(){
@@ -179,6 +212,117 @@ ad_rescue(){
  [[ $a =~ ^[Yy]$ ]] || return 0
  cmd "ssh root@$ip 'bootcount reset && bootcount show'"
  ssh "${o[@]}" "root@$ip" 'bootcount reset && bootcount show' && printf '%s  [+] bootcount reset 완료 — 다시 업데이트하세요.%s\n' "$GREEN" "$RESET"
+}
+
+# pick_one <제목> <항목...>: 하나면 그대로, 여럿이면 메뉴 (최대 9)
+pick_one(){ local a i t=$1; shift
+ (($# == 1)) && { printf '%s\n' "$1"; return 0; }
+ for i in $(seq 1 $#); do item "$i" "${!i##*/}" "$(dirname "${!i}")" >&2; done
+ ask "$t" a >&2 || return 130
+ [[ $a =~ ^[1-9]$ && $a -le $# ]] || return 130
+ printf '%s\n' "${!a}"
+}
+# pcat_qdl <폴더> <qdl 인자...>: EDL 안정 대기 → sudo qdl. EDL 이 끊겨 실패하면 홀드 후 그 단계부터 다시
+pcat_qdl(){
+ local d=$1 n=0 sig; shift
+ printf '  [TOTAL] %s\n' "$(cat "$d"/rawprogram*.xml 2>/dev/null | grep -oE 'filename="[^"]+"' | wc -l)"   # qdl 'flashed … successfully' 수 → 단계 진행바
+ while :; do
+  wait_dev 'IVI EDL (05c6:9008)' 90 ivi_edl || return 1
+  edl_settle ivi_edl || { err 'IVI EDL 이 계속 끊깁니다 — USB 케이블을 PC에 직접 연결하세요.'; return 1; }
+  cwc_edl && { err 'CWC도 EDL 모드입니다 — qdl 이 CWC를 잡을 수 있으니 CWC USB를 뺀 뒤 다시 시작하세요.'; return 1; }
+  sudo -n true 2>/dev/null || { cmd sudo -v; sudo -v || return 1; }
+  cmd "( cd ${d} && sudo qdl $* )"
+  sig=$(usb_sig)
+  ( cd "$d" && sudo -n qdl "$@" </dev/null ) && return 0
+  (( $? == 130 )) && return 130
+  ivi_edl && [[ $(usb_sig) == "$sig" ]] && { err "qdl 실패: ${d##*/} — 위 로그를 확인하세요."; return 1; }   # EDL 그대로 → 진짜 실패
+  retry_ok n || return 1
+  hold 'IVI EDL (05c6:9008)' ivi_edl
+  printf '%s  [!] %s 를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "${d##*/}" "$n" "$HOLD_MAX" "$RESET"
+ done
+}
+# IVI 복구 — SA8255 PCAT 가이드 (방법 1: qdl): 부팅 실패로 adb·fastboot 가 안 될 때 EDL 에서 다시 쓴다
+# 기본은 UFS 만 (가이드: 일반적으로는 UFS 내용만) · 전체는 Provisioning → CDT → SAIL → UFS (marvin PCAT 과 같은 순서)
+pcat_fh(){ [[ -f $1/prog_firehose_ddr.elf ]] && { echo "$1/prog_firehose_ddr.elf"; return; }; find "$2" -maxdepth 3 -name prog_firehose_ddr.elf 2>/dev/null | head -1; }
+pcat_files(){ local x; for x in "$1"/rawprogram*.xml; do [[ -f $x ]] && ! grep -q 'label="SAIL_' "$x" && echo "${x##*/}"; done; for x in "$1"/patch*.xml; do [[ -f $x ]] && echo "${x##*/}"; done; }   # UFS 에 SAIL 항목이 섞이지 않게
+run_pcat(){
+ local root a dip= f m files=() N i=1 role dir fh
+ declare -A R
+ heading 'IVI 복구 — PCAT (EDL · qdl)'
+ printf '  부팅에 실패해 adb · fastboot 업데이트가 안 될 때 EDL 모드에서 IVI 저장장치를 다시 씁니다.\n'
+ m=${PCAT_MODE:-}
+ if [[ -z $m ]]; then
+  item 1 'UFS만 (권장 · 일반 복구)' 'UFS FUSING BIN'; item 2 '전체' 'UFS Provisioning → CDT → SAIL NOR → UFS (marvin PCAT 과 같음)'
+  ask '복구 범위' m || return 130
+ fi
+ case $m in 1) N=4;; 2) N=7;; *) return 130;; esac
+ stp 1/$N 'PCAT 이미지 확인'
+ mapfile -t a < <(pcat_roots)
+ if ((${#a[@]})); then root=$(pick_one 'PCAT 선택' "${a[@]}") || return 130
+ else
+  mapfile -t a < <(pcat_tgz)
+  ((${#a[@]})) || { err 'IVI PCAT 이미지가 없습니다 — prog_firehose_ddr.elf 가 든 PCAT 폴더 또는 *PCAT*.tgz 를 ~/Documents 에 두세요.'; return 1; }
+  f=$(pick_one 'PCAT 압축 선택' "${a[@]}") || return 130
+  printf '  압축 해제  %s  (수 분 걸립니다)\n' "$f"
+  cmd "tar -xzf '$f' -C '${f%/*}'"
+  tar -I "$(command -v pigz || echo gzip)" -xf "$f" -C "${f%/*}" || { err 'PCAT 압축 해제에 실패했습니다 (디스크 공간 확인).'; return 1; }
+  mapfile -t a < <(pcat_roots)
+  ((${#a[@]})) || { err '압축 안에서 PCAT(prog_firehose_ddr.elf)를 찾지 못했습니다.'; return 1; }
+  root=$(pick_one 'PCAT 선택' "${a[@]}") || return 130
+ fi
+ while IFS=$'\t' read -r role dir; do R[$role]=$dir; done < <(pcat_map "$root")
+ for role in prov cdt sail ufs; do printf '  %-5s %s\n' "${role^^}" "${R[$role]:-—}"; done
+ [[ -n ${R[ufs]:-} ]] || { err "UFS 이미지(rawprogram*.xml)를 찾지 못했습니다: $root"; return 1; }
+ if ((m == 2)); then for role in prov cdt sail; do [[ -n ${R[$role]:-} ]] || { err "전체 복구에 필요한 ${role^^} 이미지가 없습니다 — 1(UFS만)로 진행하거나 PCAT 폴더를 확인하세요."; return 1; }; done; fi
+ for role in "${!R[@]}"; do [[ -n $(pcat_fh "${R[$role]}" "$root") ]] || { err "prog_firehose_ddr.elf 가 없습니다: ${R[$role]}"; return 1; }; done
+ if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
+  ask 'IVI 저장장치를 PCAT 이미지로 다시 씁니다(데이터 삭제). 진행할까요? [y/N]' a || return 130
+  [[ $a =~ ^[Yy]$ ]] || return 130
+ fi
+ if ! command -v qdl >/dev/null && [[ ! -x /snap/bin/qdl ]]; then
+  cmd 'sudo snap install qdl'
+  sudo snap install qdl || { err 'qdl 설치에 실패했습니다 — 인터넷 연결을 확인하거나 sudo snap install qdl 을 직접 실행하세요.'; return 1; }
+ fi
+ export PATH=$PATH:/snap/bin
+ cmd sudo -v   # EDL 전환 전에 — EDL 뒤에 물으면 입력하는 동안 시작이 늦어진다
+ sudo -v || { err 'sudo 인증에 실패했습니다.'; return 1; }
+ stp 2/$N 'EDL 모드 전환'
+ if ivi_edl; then printf '%s  [+] 이미 EDL 모드입니다.%s\n' "$GREEN" "$RESET"
+ elif adb_pick IVI; then   # 가이드 방법 3
+  cmd adb root; adb root >/dev/null 2>&1; sleep 2; timeout 15 adb wait-for-device 2>/dev/null
+  cmd adb shell reboot edl; adb shell reboot edl >/dev/null 2>&1
+  printf '  IVI 화면이 꺼진 뒤 EDL 진입까지 시간이 걸립니다.\n'
+ elif probe 10.0.13.0; then   # 가이드 방법 4 (AD 를 거치지 않고 OBD 로 PVM 에 바로)
+  printf '  IVI PVM 비밀번호는 PCAT 가이드의 PVM 비밀번호입니다.\n'
+  cmd 'ssh root@10.0.13.0 reboot edl'
+  ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR root@10.0.13.0 reboot edl
+ else   # 가이드 방법 2
+  dip=1
+  printf '%s  [!] IVI 에 연결할 길이 없습니다 — IVI 보드의 DIP 스위치 3번을 ON 으로 바꾸고 전원을 다시 켜세요. (5번은 항상 ON)%s\n' "$AMBER" "$RESET"
+ fi
+ wait_dev 'IVI EDL (05c6:9008) — 부팅 실패 · DIP 3번 ON · reboot edl' 180 ivi_edl || return 1
+ if ((m == 2)); then
+  dir=${R[prov]}; f=$(compgen -G "$dir/provision*.xml" | grep -v '\.qdl\.xml$' | head -1)
+  stp 3/$N "UFS Provisioning (${dir##*/})"
+  cmd "perl -0777 -pe '…' ${f##*/} > provision_default.qdl.xml"
+  perl -0777 -pe 's/\r//g; s/<!--.*?-->//sg; s/^\s+<\?xml/<?xml/s' "$f" >"$dir/provision_default.qdl.xml" || { err 'provision xml 변환에 실패했습니다.'; return 1; }
+  pcat_qdl "$dir" "$(pcat_fh "$dir" "$root")" provision_default.qdl.xml || return
+  dir=${R[cdt]}; mapfile -t files < <(pcat_files "$dir")
+  stp 4/$N "CDT FUSING BIN (${dir##*/})"
+  pcat_qdl "$dir" "$(pcat_fh "$dir" "$root")" "${files[@]}" || return
+  dir=${R[sail]}; files=(); for f in "$dir"/rawprogram*.xml "$dir"/patch*.xml; do [[ -f $f ]] && files+=("${f##*/}"); done
+  stp 5/$N "SPINOR SAIL NOR (${dir##*/})"
+  pcat_qdl "$dir" --storage spinor "$(pcat_fh "$dir" "$root")" "${files[@]}" || return
+  i=6
+ else i=3; fi
+ dir=${R[ufs]}; mapfile -t files < <(pcat_files "$dir")
+ stp $i/$N "UFS FUSING BIN (${dir##*/})"
+ pcat_qdl "$dir" --allow-fusing "$(pcat_fh "$dir" "$root")" "${files[@]}" || return
+ printf '%s  [+] PCAT 기록 완료%s\n' "$GREEN" "$RESET"
+ stp $N/$N '부팅 확인'
+ [[ -n $dip ]] && printf '%s  [!] DIP 스위치 3번을 OFF 로 되돌리고 전원을 다시 켜세요 — ON 이면 계속 EDL 로 들어갑니다.%s\n' "$AMBER" "$RESET"
+ if wait_dev 'IVI adb (부팅 완료)' 300 adb_pick IVI; then printf '%s  [+] IVI 복구 완료 — 이어서 IVI 업데이트(ff_all)를 하세요.%s\n' "$GREEN" "$RESET"
+ else printf '%s  [!] 부팅을 확인하지 못했습니다 — 전원을 다시 켠 뒤 IVI 화면 · adb 를 확인하세요.%s\n' "$AMBER" "$RESET"; fi
 }
 
 # Nav — IVI GVM(10.0.14.0) 에 네트워크 adb 로 붙어 내비 apk 설치 (adb connect → adb install -r)
@@ -283,13 +427,18 @@ adb_pick(){
  ((${#ids[@]} == 1)) && export ANDROID_SERIAL=${ids[0]}
 }
 # CWC EDL(QDL 05c6:9008)의 시리얼 포트 — 가이드는 /dev/ttyUSB0 고정이지만 다른 USB 시리얼이 있으면 번호가 바뀐다
+# EDL(05c6:9008)은 CWC · IVI 가 같다 — USB 이름 'QUSB_BULK_CID:<칩>_SN:…' 의 칩 ID 로 구분 (CWC SA525M = 0443, 기록상 모든 CWC)
+CWC_EDL_CID=${CWC_EDL_CID:-0443}
+edl_devs(){ local d; for d in /sys/bus/usb/devices/*; do [[ $(cat "$d/idVendor" "$d/idProduct" 2>/dev/null | tr -d '\n') == 05c69008 ]] && printf '%s\t%s\n' "${d##*/}" "$(cat "$d/product" 2>/dev/null)"; done; }
+cwc_edl(){ edl_devs | grep -q "CID:$CWC_EDL_CID"; }
+ivi_edl(){ edl_devs | grep -v "CID:$CWC_EDL_CID" | grep -q .; }
 qdl_port(){
  local t d
  for t in /sys/class/tty/ttyUSB*; do
   [[ -e $t ]] || continue
   d=$(readlink -f "$t/device")
   while [[ $d == /sys/* && ! -e $d/idVendor ]]; do d=${d%/*}; done
-  [[ $(cat "$d/idVendor" "$d/idProduct" 2>/dev/null | tr -d '\n') == 05c69008 ]] && { echo "/dev/${t##*/}"; return 0; }
+  [[ $(cat "$d/idVendor" "$d/idProduct" 2>/dev/null | tr -d '\n') == 05c69008 ]] && grep -q "CID:$CWC_EDL_CID" "$d/product" 2>/dev/null && { echo "/dev/${t##*/}"; return 0; }   # IVI EDL 은 제외
  done
  return 1
 }
@@ -349,7 +498,8 @@ run_ivi(){
 ivi_back(){ fb_any || adb_pick IVI; }
 cwc_back(){ qdl_port || adb_pick CWC; }
 # qdl_settle: EDL 포트가 6초 동안 그대로일 때까지 — 성공한 nand 는 EDL 후 6~11초에 시작했고, 5초 · 22초 · 41초는 Sahara 실패
-qdl_settle(){ local p s i; for i in 1 2 3 4 5 6 7 8 9 10; do p=$(qdl_port) && s=$(usb_sig) && sleep 6 && [[ $(qdl_port) == "$p" && $(usb_sig) == "$s" ]] && return 0; sleep 1; done; return 1; }
+edl_settle(){ local s i; for i in 1 2 3 4 5 6 7 8 9 10; do "$@" >/dev/null && s=$(usb_sig) && sleep 6 && "$@" >/dev/null && [[ $(usb_sig) == "$s" ]] && return 0; sleep 1; done; return 1; }
+qdl_settle(){ edl_settle qdl_port; }
 # nand_ok <로그>: fh_loader 가 끝까지 성공 — 스크립트 종료 코드는 마지막 --reset 것이라 믿을 수 없다
 nand_ok(){ grep -q 'All Finished Successfully' "$1" && ! grep -qE 'Sahara protocol error|\{ERROR' "$1"; }
 # CWC (가이드: flash_image-mini 폴더) — adb → EDL(QDL) → sudo nand(/dev/ttyUSB) → 재부팅 2~3분 → ./flash_full_image.sh adb(emmc)
@@ -608,6 +758,7 @@ main(){
   item 7 'VLAN 129' 'Netplan · 10.0.128.10/24'
   item 8 'SDV Console' 'ssh root@10.0.11.0 → sdv-console'
   item 9 'Nav' "adb $NAV_IP → 내비 apk 설치"
+  item p 'IVI 복구' 'PCAT · EDL qdl (부팅 실패 시)'
   item r '새로고침' '상태 다시 읽기'
   item 0 '종료' ''
   ask '번호 [0-9]' c || exit 0
@@ -621,6 +772,7 @@ main(){
    7) bash "$HERE/setup/vlan.sh"; pause;;
    8) run_sdv; pause;;
    9) run_nav; pause;;
+   p|P) run_pcat; pause;;
    0|q) exit 0;;
    r|'') resolve;;
    *) err "없는 번호입니다: $c"; sleep 1;;
@@ -635,10 +787,12 @@ XP2 Console v$APP_VER — AD · IVI · CWC · MCU · 진단 · 설정
   (없음)                 대화형 메뉴
   ping                   제어기 9종 PING
   vcheck <ver|all|lbm>   SW 버전 / LBM 확인
+  carver                 연결된 차량의 SW 버전 (이름\t버전\t읽은 곳)
   mcu                    MCU 업데이트 (RH · RR · LH · XVC · CWC)
   ad | ivi | cwc         플래시 (AD Main/Sub · IVI · CWC)
   vlan                   VLAN 129 설정
   nav                    내비 apk 설치 (adb $NAV_IP · NAV_APK 패턴)
+  pcat                   IVI 복구 — PCAT (EDL · qdl)
   gui                    데스크톱 앱 창
   status                 장비 연결 상태 · 실행 파일 경로
   versions               AP 버전 폴더 목록
@@ -654,6 +808,19 @@ resolve
 case "${1:-}" in
  ping) exec bash "$HERE/tools/ping_xp2.sh";;
  vcheck) shift; exec python3 "$HERE/tools/vcheck" "$@";;
+ carver) exec timeout 40 python3 - "$HERE/tools/vcheck" </dev/null <<'PY'
+import contextlib, importlib.machinery as m, importlib.util as u, io, json, os, sys
+l = m.SourceFileLoader("vcheck", sys.argv[1]); v = u.module_from_spec(u.spec_from_loader("vcheck", l)); l.exec_module(v)
+os.environ.setdefault("VT_PASS", v.load_pass() or "")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):  # 진행률 줄은 버리고 JSON 만 (읽기 전용 진단 · K/N 은 dm-agent 를 멈출 수 있어 제외)
+    v.cmd_versions(v.identify(), ["--json", "--no-kn"])
+t = buf.getvalue()
+for r in json.loads(t[t.find("[\n"):] if "[\n" in t else "[]"):
+    if "--no-kn" not in r["source"]:
+        print(v.zone_label(r["ecu"]), r["version"] or "", r["source"], sep="\t")
+PY
+;;
  mcu|t32) shift; run_t32 "$@"; exit;;   # 인자 없으면 메뉴, 'RH:ivt RH:gcs XVC:ivt' 면 바로 실행(GUI 선택 화면)
  status) printf '  SW %s  →  %s\n' "$VER" "$AP_ROOT"; status; for f in "$AD_TOOL" "$CWC_TOOL" "$IVI_SCRIPT"; do [[ -n $f ]] && printf '    %s\n' "$(vtag "$f")"; done; exit;;
  versions) versions; exit;;
@@ -664,6 +831,7 @@ case "${1:-}" in
  vlan) exec bash "$HERE/setup/vlan.sh";;
  sdv) run_sdv; exit;;
  nav) run_nav; exit;;
+ pcat) run_pcat; exit;;
  gui) [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || { err '화면(DISPLAY)이 없어 GUI를 열 수 없습니다 — 인자 없이 실행하면 터미널 메뉴가 열립니다.'; exit 1; }
      exec python3 "$HERE/gui/xp2gui.py";;
  -v|--version) echo "xp2console $APP_VER"; exit 0;;

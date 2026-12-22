@@ -10,6 +10,8 @@ classify(line) -> (종류, 문구) | None
   total     지금 단계에서 처리할 항목 수 (xp2console 의 [TOTAL] n 줄)
   sub       단계 안 항목 하나 끝남 (CWC nand fh_loader 의 FILE 줄)
 """
+import json
+import os
 import re
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
@@ -76,6 +78,9 @@ def classify(line):
     if m:
         return "total", m[1]
     m = re.search(r"\{<program> FILE: '([^']+)'\}", s)  # fh_loader (CWC nand)
+    if m:
+        return "sub", m[1]
+    m = re.search(r'flashed "([^"]+)" successfully', s)  # qdl (IVI PCAT)
     if m:
         return "sub", m[1]
     m = CMD.match(s)
@@ -193,7 +198,9 @@ HINTS = [
     (re.compile(r"\[sudo\]|password for \S+:|sudo .*(?:암호|password)", re.I), "이 PC(우분투) 로그인 비밀번호 — 장비 비밀번호가 아닙니다"),
     (re.compile(r"10\.0\.1[12]\.0.*(?:password|암호)", re.I), "AD 비밀번호 — 업데이트 가이드의 AD 비밀번호"),
     (re.compile(r"10\.0\.0\.61.*(?:password|암호)", re.I), "CWC 비밀번호 — 업데이트 가이드의 CWC 비밀번호"),
+    (re.compile(r"10\.0\.13\.0.*(?:password|암호)", re.I), "IVI PVM 비밀번호 — PCAT 가이드의 PVM 비밀번호"),
     (re.compile(r"Does the disk layout look correct", re.I), "위 파티션 표가 정상(오류 없이 출력)이면 Yes"),
+    (re.compile(r"복구 범위"), "1 UFS만 — 일반 복구 (권장) · 2 전체 — Provisioning · CDT · SAIL · UFS (UFS 구성 자체가 깨졌을 때)"),
     (re.compile(r"업데이트 방식"), "1 USB — nand + emmc (기본) · 2 SSH — emmc만 · 3 SSH flash_tool — nand + emmc (USB 불필요)"),
 ]
 
@@ -202,3 +209,86 @@ def hint(lines, prompt=""):
     """지금 입력창에 무엇을 넣어야 하는지 한 줄 안내 — 모르면 None."""
     q = question(lines, prompt) + " " + clean(prompt)
     return next((text for rx, text in HINTS if rx.search(q)), None)
+
+
+# ── 단계별 예상 시간 → 전체 진행률 · 남은 시간 ─────────────────────────
+class Plan:
+    """xp2console [Step i/N] 단계마다 지난 성공 때 걸린 시간을 기억해 (작업 · N 별)
+    전체 % 를 단계 길이 비중으로, 남은 시간을 단계 예상 시간 합으로 계산한다.
+    기록이 없으면 단계를 같은 비중으로 보고 남은 시간은 모른다(None). 입력 대기 시간은 빼고 잰다."""
+
+    def __init__(self, path, key):
+        self.path, self.key = path, key
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.hist = json.load(f)
+        except (OSError, ValueError):
+            self.hist = {}
+        if not isinstance(self.hist, dict):
+            self.hist = {}
+        self.i = self.n = self.t0 = None
+        self.paused, self.pause_at, self.done = 0.0, None, {}
+
+    def expected(self, n):
+        known = {}
+        for k, v in self.hist.get(self.key, {}).get(str(n), {}).items():
+            if str(k).isdigit() and isinstance(v, (int, float)) and v > 0:
+                known[int(k)] = float(v)
+        if not known:
+            return None
+        fill = sorted(known.values())[len(known) // 2]  # 기록 없는 단계는 중간값으로
+        return [known.get(k, fill) for k in range(1, n + 1)]
+
+    def elapsed(self, now):
+        held = self.paused + (now - self.pause_at if self.pause_at is not None else 0.0)
+        return max(now - self.t0 - held, 0.0)
+
+    def stage(self, i, n, now):
+        if self.i is not None and self.n == n and i != self.i:
+            self.done[self.i] = self.elapsed(now)
+        if i != self.i or n != self.n:
+            self.i, self.n, self.t0, self.paused = i, n, now, 0.0
+            self.pause_at = now if self.pause_at is not None else None
+
+    def hold(self, now):  # 입력 대기 시작 (비밀번호 등) — 사람 속도는 단계 시간에서 뺀다
+        if self.pause_at is None:
+            self.pause_at = now
+
+    def release(self, now):
+        if self.pause_at is not None:
+            self.paused += now - self.pause_at
+            self.pause_at = None
+
+    def estimate(self, sub, now):
+        """sub: 단계 안 실제 진행(0~1) · 모르면 None
+        → (단계 진행, 전체 진행, 단계 남은 초, 전체 남은 초, 추정 여부). 남은 초는 기록이 없으면 None."""
+        i, n = self.i, self.n
+        exp = self.expected(n)
+        el = self.elapsed(now)
+        if exp is None:
+            s = sub or 0.0
+            return s, (i - 1 + s) / n, None, None, False
+        e = exp[i - 1]
+        guess = sub is None
+        s = min(el / e, 0.95) if guess else min(max(sub, 0.0), 1.0)
+        step_left = el * (1 - s) / s if not guess and s >= 0.05 else max(e - el, 0.0)
+        f = (sum(exp[:i - 1]) + s * e) / sum(exp)
+        return s, f, step_left, step_left + sum(exp[i:]), guess
+
+    def commit(self, now):
+        """성공으로 끝났을 때만 기록 — 실패 · 재시도 · 중단 시간이 예상을 망치지 않게."""
+        if self.i is None:
+            return
+        self.done[self.i] = self.elapsed(now)
+        h = self.hist.setdefault(self.key, {}).setdefault(str(self.n), {})
+        for k, v in self.done.items():
+            old = h.get(str(k))
+            h[str(k)] = round(v if not isinstance(old, (int, float)) else 0.5 * old + 0.5 * v, 1)  # 최근 쪽에 무게
+        tmp = self.path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.hist, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass  # 기록 실패는 업데이트와 무관 — 다음엔 같은 비중으로 계산될 뿐

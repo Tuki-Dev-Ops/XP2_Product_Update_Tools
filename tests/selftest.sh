@@ -35,6 +35,27 @@ printf '{All Finished Successfully}\n' >"$T/n1"; nand_ok "$T/n1" || { echo "FAIL
 printf 'ERROR: function: sahara_main:1269 Sahara protocol error\n{ERROR: WritePort:5619 Could not write\nPress any key to exit\n' >"$T/n2"; nand_ok "$T/n2" && { echo "FAIL nand: Sahara 실패"; exit 1; }
 printf '{All Finished Successfully}\n{ERROR: WritePort:5619 Could not write\n' >"$T/n3"; nand_ok "$T/n3" && { echo "FAIL nand: 중간 실패"; exit 1; }
 : >"$T/n4"; nand_ok "$T/n4" && { echo "FAIL nand: 빈 로그"; exit 1; }
+# EDL 구분: CWC(CID:0443) · IVI(그 외) — 둘 다 05c6:9008 (CWC nand 가 IVI 를 잡거나 PCAT 이 CWC 를 잡으면 안 된다)
+eval "$(grep -E '^(CWC_EDL_CID=|cwc_edl\(\)|ivi_edl\(\))' "$X")"
+edl_devs(){ printf '4-1\tQUSB_BULK_CID:0443_SN:BC05CC6E\n'; }; cwc_edl && ! ivi_edl || { echo "FAIL edl: CWC 만"; exit 1; }
+edl_devs(){ printf '3-2\tQUSB_BULK_CID:0461_SN:12345678\n'; }; ivi_edl && ! cwc_edl || { echo "FAIL edl: IVI 만"; exit 1; }
+edl_devs(){ :; }; ! ivi_edl && ! cwc_edl || { echo "FAIL edl: 없음"; exit 1; }
+unset -f edl_devs
+# IVI 복구(PCAT): 범위 1(UFS만) → 파일 역할 표시 → 확인에서 n (실제 qdl · EDL 없음). AD 의 PCAT_BIN_DIR 은 후보가 아니다
+for s in 0_UFS_PROVISIONING_if_necessary 1_CDT_FUSING_BIN 2_SPINOR_SAIL_NOR 3_UFS_FUSING_BIN; do mkdir -p "$T/h/Documents/ivi/pcat/$s"; : >"$T/h/Documents/ivi/pcat/$s/prog_firehose_ddr.elf"; done
+mkdir -p "$T/h/Documents/x/AD/PCAT_BIN_DIR/3_UFS_FUSING_BIN"; : >"$T/h/Documents/x/AD/PCAT_BIN_DIR/3_UFS_FUSING_BIN/prog_firehose_ddr.elf"
+pc=$(printf '1\nn\n' | HOME=$T/h "$X" pcat 2>&1) && { echo "FAIL pcat: n 은 exit 130"; exit 1; } || [[ $? == 130 ]]
+grep -q "UFS   $T/h/Documents/ivi/pcat/3_UFS_FUSING_BIN" <<<"$pc" && grep -q "SAIL  $T/h/Documents/ivi/pcat/2_SPINOR_SAIL_NOR" <<<"$pc" \
+ && ! grep -q 'PCAT 선택' <<<"$pc" && ! grep -q 'EDL 모드 전환' <<<"$pc" || { echo "FAIL pcat: 역할 표시 · AD 제외 · 확인 전 진행"; printf '%s\n' "$pc" | tail -12; exit 1; }
+# 폴더 이름이 달라도 파일 내용으로: SAIL_ 라벨 → sail · provision xml → prov · 나머지 rawprogram → ufs
+eval "$(sed -n '/^pcat_role()/,/^}/p' "$X")"
+mkdir -p "$T/r/a" "$T/r/b" "$T/r/c"; echo '<program label="SAIL_DLP" filename="x"/>' >"$T/r/a/rawprogram0.xml"; : >"$T/r/b/provision_default.xml"
+echo '<program label="xbl_a" filename="x"/>' >"$T/r/c/rawprogram0.xml"; echo '<program label="SAIL_HYP"/>' >"$T/r/c/rawprogram9.xml"
+[[ $(pcat_role "$T/r/a") == sail && $(pcat_role "$T/r/b") == prov && $(pcat_role "$T/r/c") == ufs ]] || { echo "FAIL pcat: 내용으로 역할"; exit 1; }
+# 전체(2)는 Provisioning · CDT · SAIL 이 다 있어야 시작
+mv "$T/h/Documents/ivi/pcat/2_SPINOR_SAIL_NOR" "$T/h/sail_moved"
+pc=$(printf '2\n' | HOME=$T/h "$X" pcat 2>&1) && { echo "FAIL pcat: SAIL 없으면 전체는 실패"; exit 1; }
+grep -q '전체 복구에 필요한 SAIL' <<<"$pc" || { echo "FAIL pcat: 전체 누락 안내"; exit 1; }
 # T32: 대상별 이미지 매핑 · 실패 경로는 END (ENDDO 면 중첩 DO 에서 계속 진행됨)
 M="$T/mcu/0.10.0.2Version"; mkdir -p "$M"
 for f in GCS_K324_M7_RH_slotA.elf GCS_K324_M7_RR_slotA.elf GrayVIP_IVT_GCS_N01RH_Blob.bin GrayVIP_IVT_XVC_N01_Blob.bin mcu-cwc-S32k358_slotA.elf \
