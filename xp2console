@@ -12,7 +12,9 @@ T32_BIN="${T32_BIN:-$HOME/Documents/T32/bin/pc_linux64}"
 APP_VER="1.1.0"
 # 업데이트 파일 넣는 곳: 저장소의 packages/ (build.sh 가 위치를 적어 둠 — 앱은 캐시에서 돌아서 직접 모른다)
 PKG_DIR=${XP2_PKG_DIR:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/xp2console/packages_dir" 2>/dev/null)}
-[[ -d $PKG_DIR ]] || PKG_DIR=$HERE/packages
+[[ -n ${XP2_PKG_DIR:-} ]] && mkdir -p "$PKG_DIR"   # 직접 지정한 곳은 없으면 만든다
+# 등록이 없으면: 저장소에서 직접 실행 중이면 그 packages/, 실행 파일만 받은 PC 면 ~/Documents/XP2_Packages (캐시는 지워질 수 있어 안 씀)
+[[ -d $PKG_DIR ]] || { [[ $HERE != */.cache/* && -d $HERE/packages ]] && PKG_DIR=$HERE/packages || PKG_DIR=$HOME/Documents/XP2_Packages; }
 
 # Ctrl+C 는 하위 작업만 끊고 메뉴로 돌아온다 (handler trap 은 자식에게 상속되지 않음)
 trap 'echo' INT
@@ -77,6 +79,97 @@ dev_at(){
  f=$(awk -F'\t' -v d="$1" -v v="$2" '$1==d && $2==v{print $3}' <<<"$CATALOG" | tail -1)
  [[ -n $f || -z $2 ]] || f=$(awk -F'\t' -v d="$1" -v v="$2" '$1==d && (index($2, v"-")==1 || index(v, $2"-")==1){print $3}' <<<"$CATALOG" | tail -1)
  echo "$f"
+}
+# ── organize: PC 에서 찾은 업데이트 파일을 packages/<장비>/<버전>/ 으로 옮겨 정리 (-n = 미리보기만)
+# 같은 디스크면 이동은 즉시. 이미 같은 이름이 있으면 건너뛰고, 비게 된 원래 폴더만 지운다 (rmdir = 빈 폴더만)
+pkg_root(){ local p=${1%/*}; while [[ $p == */* && ${p##*/} != *.v[0-9]* ]]; do p=${p%/*}; done; [[ ${p##*/} == *.v[0-9]* ]] && echo "$p" || echo "${1%/*}"; }
+# 빈 폴더만 위로 지움 — 홈 · 홈 바로 아래(~/Documents 등) · /media/<사용자> 같은 얕은 경로 · packages 는 남긴다
+rmdir_up(){ local d=$1; while [[ $d == /*/*/* && $d != "$HOME" && ${d%/*} != "$HOME" && $d != "$PKG_DIR"* ]] && rmdir "$d" 2>/dev/null; do d=${d%/*}; done; }
+organize(){
+ local dry= auto= dev ver path src dst f f2 n=0 log
+ case ${1:-} in -n) dry=1;; auto) auto=1;; esac
+ log=${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/organize-$(date +%Y%m%d-%H%M%S).tsv   # 되돌리기용: 원래\t새 경로
+ mkdir -p "${log%/*}"
+ move(){
+  if [[ -n $auto ]] && [[ $(stat -c %d "$3") != $(stat -c %d "$PKG_DIR") ]]; then   # 앱 시작 정리: 다른 디스크(USB)는 옮기지 않음
+   printf '  건너뜀 (다른 디스크) %s\n' "${3/#"$HOME"/\~}"; return; fi
+  printf '  %-4s v%-12s %s\n%22s→ %s\n' "$1" "$2" "${3/#"$HOME"/\~}" '' "${4/#"$HOME"/\~}"; n=$((n+1))
+  [[ -n $dry ]] && return; mkdir -p "${4%/*}"; mv -n "$3" "$4" && printf '%s\t%s\n' "$3" "$4" >>"$log"; }
+ XP2_FRESH=1 cat_get
+ while IFS=$'\t' read -r dev ver path; do
+  [[ -n $dev && -n $ver && $path != "$PKG_DIR"/* ]] || continue
+  if [[ $dev == MCU ]]; then   # 이미지 폴더 안의 것을 버전 폴더로
+   for f in "$path"/*; do [[ -e $PKG_DIR/MCU/$ver/${f##*/} ]] || move MCU "$ver" "$f" "$PKG_DIR/MCU/$ver/${f##*/}"; done
+   [[ -n $dry ]] || rmdir_up "$path"
+  else                         # 패키지 폴더(…v0.7.1.1-003) 통째로
+   src=$(pkg_root "$path"); dst=$PKG_DIR/$dev/$ver/${src##*/}
+   [[ -e $dst ]] && { printf '  건너뜀 (이미 있음) %s\n' "${dst/#"$HOME"/\~}"; continue; }
+   move "$dev" "$ver" "$src" "$dst"; [[ -n $dry ]] || rmdir_up "${src%/*}"
+  fi
+ done <<<"$CATALOG"
+ while IFS= read -r f; do       # 네비 apk
+  [[ -n $f && $f != "$PKG_DIR"/* ]] || continue
+  f2=${f##*/}; ver=$(pkg_ver "${f2%.*}"); dst=$PKG_DIR/NAV/${ver:-etc}/${f##*/}
+  [[ -e $dst ]] || { move NAV "${ver:-?}" "$f" "$dst"; [[ -n $dry ]] || rmdir_up "${f%/*}"; }
+ done < <(nav_apks)
+ ((n)) || echo '  옮길 파일이 없습니다 (이미 정리됨)'
+ [[ -n $dry ]] && echo "  (미리보기 — 실제로 옮기려면 -n 없이)" || { ((n)) && echo "  되돌리기 목록: ${log/#"$HOME"/\~}"; rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/catalog.tsv"; }
+}
+# ── 검수: 찾은 패키지마다 업데이트에 꼭 필요한 파일이 있는지 (R\t상태\t메시지)
+verify(){
+ local dev ver path d m
+ cat_get
+ while IFS=$'\t' read -r dev ver path; do
+  [[ -n $dev ]] || continue
+  d=${path%/*}; m=
+  case $dev in
+   AD)  [[ -x $path ]] || m='flash_tool 실행 권한 없음'
+        [[ -n $m || -n $(find "$d" -maxdepth 1 -name '*.ext4' -print -quit) ]] || m='이미지(.ext4) 없음';;
+   CWC) [[ -x $path ]] || m='flash_full_image.sh 실행 권한 없음'
+        [[ -n $m || -n $(find "$d" -maxdepth 3 -name flash_nand_only_linux.sh -print -quit) ]] || m='nand 스크립트 없음 (SSH eMMC 만 가능)';;
+   IVI) [[ -r $path ]] || m='ff_all.sh 읽기 불가'
+        [[ -n $m || -n $(find "$d" -maxdepth 3 -name '*.img' -print -quit) ]] || m='이미지(.img) 없음';;
+   MCU) d=$path; m=$(find "$d" -maxdepth 1 -type f \( -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \) | wc -l)
+        printf 'R\tok\tMCU v%s · 이미지 %s개\n' "$ver" "$m"; continue;;
+  esac
+  [[ -z $ver ]] && m=${m:-'버전을 알 수 없음 (폴더 · 패키지 이름에 버전 없음)'}
+  if [[ -n $m ]]; then printf 'R\twarn\t%s v%s · %s\n' "$dev" "${ver:-?}" "$m"; else printf 'R\tok\t%s v%s · 정상\n' "$dev" "$ver"; fi
+ done <<<"$CATALOG"
+}
+# pkg_dirs: 넣는 곳 폴더 자동 생성 — 장비 폴더 · 찾은 버전마다 버전 폴더 · 안내 README (이미 있으면 그대로)
+pkg_dirs(){
+ local dev ver path g
+ for dev in AD IVI CWC MCU NAV PCAT; do mkdir -p "$PKG_DIR/$dev"; g=$HERE/packages/$dev/README.md; [[ -f $g ]] && cp -n "$g" "$PKG_DIR/$dev/" 2>/dev/null; done
+ [[ -f $HERE/packages/README.md ]] && cp -n "$HERE/packages/README.md" "$PKG_DIR/" 2>/dev/null
+ while IFS=$'\t' read -r dev ver path; do
+  [[ -n $dev && -n $ver ]] || continue
+  mkdir -p "$PKG_DIR/$dev/$ver"
+  [[ -f $PKG_DIR/$dev/$ver/README.md ]] || if [[ $dev == MCU ]]; then printf '# MCU v%s\n\nT32 이미지 파일을 이 폴더에 바로 넣으세요.\n' "$ver"
+   else printf '# %s v%s\n\n패키지 폴더를 통째로 넣으세요: `%s/`\n' "$dev" "$ver" "$(pkg_name "$path")"; fi >"$PKG_DIR/$dev/$ver/README.md"
+ done <<<"$CATALOG"
+}
+# 업데이트 중인 장비가 있으면(잠금이 잡혀 있으면) 파일을 옮기지 않는다
+updates_busy(){ local f; for f in "${XP2_LOCK_DIR:-$HOME/.cache/xp2console}"/*.lock; do [[ -e $f ]] && ! flock -n "$f" true && return 0; done; return 1; }
+# ── prepare: 앱 시작 화면의 작업 — 찾기 → 정리 → 검수 (P\t%\t문구 · R\t상태\t문구)
+prepare(){
+ local out moved n
+ printf 'P\t5\t업데이트 파일 찾는 중\n'
+ XP2_FRESH=1 cat_get; n=$(grep -c . <<<"$CATALOG")
+ printf 'P\t30\t업데이트 파일 %s개 찾음\n' "$n"
+ pkg_dirs; printf 'P\t33\t폴더 준비 완료 · %s\n' "${PKG_DIR/#"$HOME"/\~}"
+ if updates_busy; then printf 'P\t60\t업데이트 진행 중 · 정리 건너뜀\n'
+ else
+  printf 'P\t35\t폴더 정리 중\n'
+  out=$(organize auto); moved=$(grep -c '→' <<<"$out")
+  grep '건너뜀' <<<"$out" | sed 's/^ *//' | while IFS= read -r l; do printf 'R\tinfo\t%s\n' "$l"; done
+  ((moved)) && { unset CATALOG; XP2_FRESH=1 cat_get; }
+  printf 'P\t60\t정리 완료 · %s건 이동\n' "$moved"
+  ((moved)) && printf 'R\tok\tpackages 로 %s건 정리\n' "$moved"
+ fi
+ pkg_dirs   # 새로 옮긴 버전의 폴더 · README
+ printf 'P\t65\t검수 중\n'
+ verify
+ printf 'P\t100\t준비 완료\n'
 }
 versions(){ cat_get; awk -F'\t' '$1!="MCU" && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
 resolve(){
@@ -874,7 +967,9 @@ PY
  mcu|t32) shift; run_t32 "$@"; exit;;   # 인자 없으면 메뉴, 'RH:ivt RH:gcs XVC:ivt' 면 바로 실행(GUI 선택 화면)
  status) printf '  SW %s  →  %s\n' "$VER" "$AP_ROOT"; status; for f in "$AD_TOOL" "$CWC_TOOL" "$IVI_SCRIPT"; do [[ -n $f ]] && printf '    %s\n' "$(vtag "$f")"; done; exit;;
  versions) versions; exit;;
- catalog) catalog; exit;;   # 장비\t버전\t경로 — PC 전체에서 찾은 업데이트 파일
+ catalog) catalog; exit;;
+ organize) shift; organize "${1:-}"; exit;;
+ prepare) prepare; exit;;   # 앱 시작: 찾기 → 정리 → 검수   # 업데이트 파일을 packages/<장비>/<버전>/ 으로 정리 (-n 미리보기)   # 장비\t버전\t경로 — PC 전체에서 찾은 업데이트 파일
  status-kv) KV=1 status; printf 'SW\tok\t%s\t\n' "${VER:-none}"; printf 'FILE\t%s\t%s\t\n' AD "$AD_TOOL" CWC "$CWC_TOOL" IVI "$IVI_SCRIPT"; exit;;
  ad) dev_menu AD; exit;;
  ivi) dev_menu IVI; exit;;

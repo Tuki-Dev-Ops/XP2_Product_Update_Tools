@@ -118,4 +118,19 @@ for want in $'^AD\t2.0.0\t.*/a/flash_tool$' $'^CWC\t2.0.0\t.*/b/flash_full_image
  grep -qP "$want" <<<"$cg" || { echo "FAIL catalog 내용 구분: $want"; echo "$cg"; exit 1; }; done
 [[ $(wc -l <<<"$cg") == 3 ]] || { echo "FAIL catalog 내용 구분: 중복"; echo "$cg"; exit 1; }
 XP2_ROOTS=$Z VER=1.2.3-rc4 "$X" status | grep -q 'image-mini-sa525m_flash_26X.v1.2.3-rc4-002' || { echo "FAIL catalog: 버전 선택"; exit 1; }
+# organize: 흩어진 패키지를 packages/<장비>/<버전>/ 으로 옮김 (미리보기는 안 옮김 · 다시 돌리면 할 일 없음)
+P=$T/pk2; mkdir -p "$P" "$T/h2"
+og=$(HOME=$T/h2 XP2_ROOTS="$Y $P" XP2_PKG_DIR=$P "$X" organize -n)
+[[ -e "$Y/2.0.0 Version/a/flash_tool" ]] && grep -q '미리보기' <<<"$og" || { echo "FAIL organize: 미리보기"; exit 1; }
+HOME=$T/h2 XP2_ROOTS="$Y $P" XP2_PKG_DIR=$P "$X" organize >/dev/null
+[[ -x $P/AD/2.0.0/a/flash_tool && -x $P/CWC/2.0.0/b/flash_full_image.sh && -f $P/IVI/2.0.0/c/ff_all.sh && ! -e "$Y/2.0.0 Version" ]] || { echo "FAIL organize: 이동"; find "$P" "$Y"; exit 1; }
+HOME=$T/h2 XP2_ROOTS="$Y $P" XP2_PKG_DIR=$P "$X" organize | grep -q '이미 정리됨' || { echo "FAIL organize: 두 번째는 할 일 없음"; exit 1; }
+# prepare (앱 시작 화면): 넣는 곳 폴더 자동 생성 → 같은 디스크 패키지 정리 → 검수
+Q=$T/pk3; mkdir -p "$T/s3/0.9.0 Version/a/PCAT_BIN_DIR" "$T/s3/0.9.0 Version/b"
+install -m755 /dev/null "$T/s3/0.9.0 Version/a/flash_tool"; : >"$T/s3/0.9.0 Version/a/x.ext4"   # 정상 AD
+install -m755 /dev/null "$T/s3/0.9.0 Version/b/ff_all.sh"                                       # 이미지 없는 IVI
+pp=$(HOME=$T/h2 XP2_ROOTS="$T/s3 $Q" XP2_PKG_DIR=$Q "$X" prepare)
+for d in AD IVI CWC MCU NAV PCAT; do [[ -d $Q/$d ]] || { echo "FAIL prepare: $d 폴더 생성"; exit 1; }; done
+[[ -x $Q/AD/0.9.0/a/flash_tool && -f $Q/AD/0.9.0/README.md ]] || { echo "FAIL prepare: 정리 · 버전 폴더"; echo "$pp"; exit 1; }
+grep -qP '^R\tok\tAD v0.9.0 · 정상' <<<"$pp" && grep -qP '^R\twarn\tIVI v0.9.0 · 이미지' <<<"$pp" && grep -qP '^P\t100\t' <<<"$pp" || { echo "FAIL prepare: 검수"; echo "$pp"; exit 1; }
 echo "selftest OK"

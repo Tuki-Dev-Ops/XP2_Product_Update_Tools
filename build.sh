@@ -12,10 +12,11 @@ python3 -m py_compile tools/vcheck gui/xp2gui.py gui/progress.py
 rm -rf tools/__pycache__ gui/__pycache__
 mkdir -p dist
 OUT=dist/start_update
-ID=$(tar c xp2console lib tools setup gui assets | sha1sum | cut -c1-12)
+GUIDES=$(find packages -name README.md | sort)   # packages/ 는 안내 README 만 (넣은 패키지 파일은 수백 GB)
+ID=$(tar c xp2console lib tools setup gui assets $GUIDES | sha1sum | cut -c1-12)
 {
 sed "s/@ID@/$ID/" setup/run-stub.sh   # 실행부(설치 · 의존성 확인 · 실행) — 끝줄 __PAYLOAD__ 뒤가 압축본
-tar cz xp2console lib tools setup gui assets
+tar cz xp2console lib tools setup gui assets $GUIDES
 } > "$OUT"
 chmod +x "$OUT"
 

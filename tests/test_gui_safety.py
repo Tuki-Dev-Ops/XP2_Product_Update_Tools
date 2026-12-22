@@ -141,6 +141,9 @@ assert prev.get_text() == "v0.6.3-rc11", prev.get_text()
 assert g.dash_state("26CA_NE1PEX.v0.6.3-rc11", "0.6.3-rc11", True) == ("최신", "ok")
 assert g.dash_state("26CA_NE1PEX.v0.6.3-rc11", "0.7.0", True) == ("업데이트 필요", "warn")
 assert g.dash_state(None, "0.7.0", True)[1] == "bad" and g.dash_state(None, None, False) == ("차량 연결 안 됨", None)
+assert g.car_major([("A", "x.v1", ""), ("B", "x.v1", ""), ("C", "x.v2", ""), ("D", None, "접속 실패")]) == "x.v1" and g.car_major([]) is None
+assert len(g.DASH_ECUS) == 9 and "XVC" in g.DASH_ECUS
+assert g.dash_state("26CA.v0.6.3-rc11", g.short_ver("26CA.v0.6.3-rc11"), True)[1] == "ok"
 print("vehicle versions OK")
 
 # 홈 표: 진행률은 % 만, 단계는 '무슨 작업 진행 중'
