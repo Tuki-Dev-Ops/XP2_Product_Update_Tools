@@ -80,7 +80,9 @@ catalog_scan(){
   # 버전: 패키지 이름의 .v<버전> → 파일 안 → 폴더 이름 ('새 폴더' · 날짜 폴더처럼 사람이 붙인 이름은 마지막)
   if [[ $f == *.v[0-9]* ]]; then v=$(pkg_ver "$f"); else v=$(content_ver "$f"); [[ -n $v ]] || v=$(pkg_ver "$f"); fi
   printf '%s\t%s\t%s\n' "$d" "$v" "$f"
- done | sort -u | sort -t$'\t' -k1,1 -k2,2V -k3,3V
+ done | sort -u | sort -t$'\t' -k1,1 -k2,2V -k3,3V |
+ awk -F'\t' '{ r[NR]=$0; d[NR]=$1; p[NR]=$3; if ($1=="T32") { t=$3; sub(/\/bin\/pc_linux64$/, "", t); root[t]=1 } }
+  END { for (i=1; i<=NR; i++) { keep=1; if (d[i]!="T32" && d[i]!="CMM") for (t in root) if (index(p[i], t "/")==1) keep=0; if (keep) print r[i] } }'
 }
 # 5초마다 도는 상태 점검(status-kv · 앱의 catalog)만 30초 캐시 — 업데이트 메뉴를 열 땐 늘 새로 (옮긴 직후 옛 경로를 쓰지 않게)
 [[ ${1:-} == @(status-kv|catalog) ]] && XP2_CACHE=1
@@ -127,6 +129,17 @@ organize(){
   [[ -n $dry ]] && return; mkdir -p "${4%/*}"; mv -n "$3" "$4" && printf '%s\t%s\n' "$3" "$4" >>"$log"; }
  XP2_FRESH=1 cat_get
  while IFS=$'\t' read -r dev ver path; do
+  if [[ $dev == @(PCAT|PTGZ) ]]; then   # IVI 복구 이미지: 폴더(또는 압축 파일) 통째로 PCAT/ 아래
+   [[ -z $path ]] && path=$ver   # 버전 칸이 비면 read 가 탭을 하나로 합쳐 경로가 둘째 칸에 온다
+   [[ $path == "$PKG_DIR/PCAT/"* ]] && continue
+   dst=$PKG_DIR/PCAT/${path##*/}
+   # 홈 · 홈 바로 아래 · 다른 업데이트 패키지가 든 폴더는 통째로 옮기지 않는다 (단계 폴더가 ~/Documents 바로 아래 있는 경우 등)
+   [[ $path == /*/*/* && $path != "$HOME" && ${path%/*} != "$HOME" ]] || { printf '  건너뜀 (위치 확인 필요) %s\n' "${path/#"$HOME"/\~}"; continue; }
+   [[ $dev == PTGZ || -z $(find "$path" -maxdepth 4 \( -name flash_tool -o -name 'ff_all*.sh' \) -print -quit) ]] || { printf '  건너뜀 (다른 패키지 포함) %s\n' "${path/#"$HOME"/\~}"; continue; }
+   [[ -e $dst ]] && { [[ -n $auto ]] || printf '  건너뜀 (이미 있음) %s\n' "${dst/#"$HOME"/\~}"; continue; }
+   move PCAT "${path##*/}" "$path" "$dst"; [[ -n $dry ]] || rmdir_up "${path%/*}"
+   continue
+  fi
   [[ $dev == @(AD|CWC|IVI|MCU) && -n $ver && $path != "$PKG_DIR/$dev/$ver" && $path != "$PKG_DIR/$dev/$ver"/* ]] || continue   # 이미 제자리
   if [[ $dev == MCU ]]; then   # 이미지 파일만 버전 폴더로 (다운로드 폴더 같은 데 섞여 있어도 다른 파일은 그대로)
    for f in "$path"/*IVT_*_Blob.bin "$path"/GCS_*_slotA.elf "$path"/mcu-cwc-*; do

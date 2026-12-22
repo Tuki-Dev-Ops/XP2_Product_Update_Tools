@@ -146,6 +146,15 @@ V=$T/t32any; mkdir -p "$V/툴/Lauterbach 2024/bin/pc_linux64" "$V/받은 파일/
 install -m755 /dev/null "$V/툴/Lauterbach 2024/bin/pc_linux64/t32marm"; : >"$V/받은 파일/XP2_cmm/Gcs/s32k3.cmm"
 cg=$(XP2_ROOTS=$V "$X" catalog)
 grep -qP '^T32\t\t.*/Lauterbach 2024/bin/pc_linux64$' <<<"$cg" && grep -qP '^CMM\t\t.*/받은 파일/XP2_cmm$' <<<"$cg" || { echo "FAIL catalog: T32 위치"; echo "$cg"; exit 1; }
+# 정리: PCAT 폴더 → PCAT/ · Nav → NAV/<버전>/ · MCU 이미지 → MCU/<버전>/ · T32 설치 폴더 안의 것은 그대로
+O=$T/mix; K=$T/pk6; mkdir -p "$O/a/b/my pcat/1_CDT_FUSING_BIN" "$O/a/nav" "$O/a/T32/bin/pc_linux64" "$O/a/T32/demo/x" "$K"
+: >"$O/a/b/my pcat/1_CDT_FUSING_BIN/prog_firehose_ddr.elf"; : >"$O/a/nav/navi42-real-release-9.1.0-rc2.apk"
+install -m755 /dev/null "$O/a/T32/bin/pc_linux64/t32marm"; printf '_X_Y.v5.0.0' >"$O/a/T32/demo/x/GCS_K324_M7_RH_slotA.elf"
+cg=$(XP2_ROOTS=$O "$X" catalog)
+! grep -q '^MCU' <<<"$cg" && grep -q '^T32' <<<"$cg" || { echo "FAIL catalog: T32 폴더 안 이미지 제외"; echo "$cg"; exit 1; }
+HOME=$T/h2 XP2_ROOTS="$O $K" XP2_PKG_DIR=$K "$X" organize >/dev/null
+[[ -f "$K/PCAT/my pcat/1_CDT_FUSING_BIN/prog_firehose_ddr.elf" && -f $K/NAV/9.1.0-rc2/navi42-real-release-9.1.0-rc2.apk \
+   && -f $O/a/T32/demo/x/GCS_K324_M7_RH_slotA.elf && -x $O/a/T32/bin/pc_linux64/t32marm ]] || { echo "FAIL organize: PCAT · Nav · T32 그대로"; find "$K" "$O"; exit 1; }
 # 다른 디스크(USB 등): 원본은 두고 복사 · 임시 폴더가 남지 않음 (/dev/shm 이 다른 파일시스템일 때만)
 U=/dev/shm/xp2test-$$
 if mkdir -p "$U/0.8.0 Version/a/PCAT_BIN_DIR" 2>/dev/null && [[ $(stat -c %d "$U") != $(stat -c %d "$T") ]]; then
