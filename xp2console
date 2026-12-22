@@ -49,16 +49,24 @@ cat_dev(){
   *) echo MCU;;
  esac
 }
+# content_ver <파일|MCU 폴더>: 폴더 이름에 버전이 없을 때 파일 안에서 — MCU 이미지에 박힌 '…_NE1PEX.v0.7.1.1' · IVI image.info 의 Android ID
+#   (AD · CWC 는 이미지가 수 GB 라 안 읽음 — 배포 패키지 이름에 늘 .v<버전> 이 있다). 여러 개면 가장 많이 나온 것
+content_ver(){
+ local fs; if [[ -d $1 ]]; then fs=("$1"/*IVT_*_Blob.bin "$1"/GCS_*_slotA.elf "$1"/mcu-cwc-*slotA.elf); else fs=("${1%/*}/image.info"); fi
+ grep -a -h -o -m1 -E '_[A-Z0-9]+\.v[0-9]+(\.[0-9]+)+(-rc[0-9]+)?' "${fs[@]}" 2>/dev/null | sed 's/.*\.v//' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}'
+}
 catalog_scan(){
- local roots=() f d
- if [[ -n ${XP2_ROOTS:-} ]]; then read -ra roots <<<"$XP2_ROOTS"; else roots=("$PKG_DIR" "$HOME" "/media/$USER" /mnt); fi
+ local roots=() f d v
+ if [[ -n ${XP2_ROOTS:-} ]]; then read -ra roots <<<"$XP2_ROOTS"; else roots=("$PKG_DIR" "$HOME" "/media/$USER" "/run/media/$USER" /mnt); fi
  find "${roots[@]}" -maxdepth 9 \( -name '.*' -o -name node_modules -o -name snap -o -name __pycache__ \) -prune -o -type f \
-  \( \( \( -name flash_tool -o -name flash_full_image.sh \) -perm -u+x \) -o -name 'ff_all*.sh' \
+  \( -name flash_tool -o -name flash_full_image.sh -o -name 'ff_all*.sh' \
      -o -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \) -print 2>/dev/null |
  while IFS= read -r f; do
   d=$(cat_dev "$f"); [[ -n $d ]] || continue
   [[ $d == MCU ]] && f=${f%/*}
-  printf '%s\t%s\t%s\n' "$d" "$(pkg_ver "$f")" "$f"
+  # 버전: 패키지 이름의 .v<버전> → 파일 안 → 폴더 이름 ('새 폴더' · 날짜 폴더처럼 사람이 붙인 이름은 마지막)
+  if [[ $f == *.v[0-9]* ]]; then v=$(pkg_ver "$f"); else v=$(content_ver "$f"); [[ -n $v ]] || v=$(pkg_ver "$f"); fi
+  printf '%s\t%s\t%s\n' "$d" "$v" "$f"
  done | sort -u | sort -t$'\t' -k1,1 -k2,2V -k3,3V
 }
 # 5초마다 도는 상태 점검이 매번 PC 를 뒤지지 않게 30초 캐시 (XP2_FRESH=1 이면 새로)
@@ -81,7 +89,8 @@ dev_at(){
  echo "$f"
 }
 # ── organize: PC 에서 찾은 업데이트 파일을 packages/<장비>/<버전>/ 으로 옮겨 정리 (-n = 미리보기만)
-# 같은 디스크면 이동은 즉시. 이미 같은 이름이 있으면 건너뛰고, 비게 된 원래 폴더만 지운다 (rmdir = 빈 폴더만)
+# 같은 디스크면 이동(즉시). 다른 디스크(USB 등)는 복사 — 원본은 그대로 두고, 숨은 임시 이름으로 다 복사한 뒤에야 이름을 바꿔
+# 반쯤 복사된 패키지가 업데이트에 잡히지 않게 한다. 이미 같은 이름이 있으면 건너뛰고, 비게 된 원래 폴더만 지운다 (rmdir = 빈 폴더만)
 pkg_root(){ local p=${1%/*}; while [[ $p == */* && ${p##*/} != *.v[0-9]* ]]; do p=${p%/*}; done; [[ ${p##*/} == *.v[0-9]* ]] && echo "$p" || echo "${1%/*}"; }
 # 빈 폴더만 위로 지움 — 홈 · 홈 바로 아래(~/Documents 등) · /media/<사용자> 같은 얕은 경로 · packages 는 남긴다
 rmdir_up(){ local d=$1; while [[ $d == /*/*/* && $d != "$HOME" && ${d%/*} != "$HOME" && $d != "$PKG_DIR"* ]] && rmdir "$d" 2>/dev/null; do d=${d%/*}; done; }
@@ -91,19 +100,28 @@ organize(){
  log=${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/organize-$(date +%Y%m%d-%H%M%S).tsv   # 되돌리기용: 원래\t새 경로
  mkdir -p "${log%/*}"
  move(){
-  if [[ -n $auto ]] && [[ $(stat -c %d "$3") != $(stat -c %d "$PKG_DIR") ]]; then   # 앱 시작 정리: 다른 디스크(USB)는 옮기지 않음
-   printf '  건너뜀 (다른 디스크) %s\n' "${3/#"$HOME"/\~}"; return; fi
+  local tmp need have
+  if [[ $(stat -c %d "$3") != $(stat -c %d "$PKG_DIR") ]]; then   # 다른 디스크: 복사
+   need=$(du -sk "$3" 2>/dev/null | cut -f1); have=$(df -Pk "$PKG_DIR" | awk 'NR==2{print $4}')
+   (( ${need:-0} + 1048576 < ${have:-0} )) || { printf '  건너뜀 (공간 부족 %sGB 필요) %s\n' "$(( ${need:-0} / 1048576 + 1 ))" "${3/#"$HOME"/\~}"; return; }
+   printf '  %-4s v%-12s %s\n%22s→ %s (복사)\n' "$1" "$2" "${3/#"$HOME"/\~}" '' "${4/#"$HOME"/\~}"; n=$((n+1))
+   [[ -n $dry ]] && return; mkdir -p "${4%/*}"; tmp=${4%/*}/.xp2-copy-${4##*/}
+   rm -rf -- "$tmp"; cp -a -- "$3" "$tmp" && mv -n -- "$tmp" "$4" && printf '%s\t%s\tcopy\n' "$3" "$4" >>"$log" || { rm -rf -- "$tmp"; printf '  복사 실패 %s\n' "${3/#"$HOME"/\~}"; }
+   return; fi
   printf '  %-4s v%-12s %s\n%22s→ %s\n' "$1" "$2" "${3/#"$HOME"/\~}" '' "${4/#"$HOME"/\~}"; n=$((n+1))
   [[ -n $dry ]] && return; mkdir -p "${4%/*}"; mv -n "$3" "$4" && printf '%s\t%s\n' "$3" "$4" >>"$log"; }
  XP2_FRESH=1 cat_get
  while IFS=$'\t' read -r dev ver path; do
-  [[ -n $dev && -n $ver && $path != "$PKG_DIR"/* ]] || continue
-  if [[ $dev == MCU ]]; then   # 이미지 폴더 안의 것을 버전 폴더로
-   for f in "$path"/*; do [[ -e $PKG_DIR/MCU/$ver/${f##*/} ]] || move MCU "$ver" "$f" "$PKG_DIR/MCU/$ver/${f##*/}"; done
-   [[ -n $dry ]] || rmdir_up "$path"
+  [[ -n $dev && -n $ver && $path != "$PKG_DIR/$dev/$ver" && $path != "$PKG_DIR/$dev/$ver"/* ]] || continue   # 이미 제자리
+  if [[ $dev == MCU ]]; then   # 이미지 파일만 버전 폴더로 (다운로드 폴더 같은 데 섞여 있어도 다른 파일은 그대로)
+   for f in "$path"/*IVT_*_Blob.bin "$path"/GCS_*_slotA.elf "$path"/mcu-cwc-*; do
+    [[ -f $f && ! -e $PKG_DIR/MCU/$ver/${f##*/} ]] && move MCU "$ver" "$f" "$PKG_DIR/MCU/$ver/${f##*/}"; done
+   [[ -n $dry ]] && continue
+   [[ $path == "$PKG_DIR"/* && $(ls -A "$path") == README.md ]] && rm -f "$path/README.md" && rmdir "$path"   # packages 안 옛 버전 폴더 (안내 파일만 남음)
+   rmdir_up "$path"
   else                         # 패키지 폴더(…v0.7.1.1-003) 통째로
    src=$(pkg_root "$path"); dst=$PKG_DIR/$dev/$ver/${src##*/}
-   [[ -e $dst ]] && { printf '  건너뜀 (이미 있음) %s\n' "${dst/#"$HOME"/\~}"; continue; }
+   [[ -e $dst ]] && { [[ -n $auto ]] || printf '  건너뜀 (이미 있음) %s\n' "${dst/#"$HOME"/\~}"; continue; }   # 앱 시작 땐 조용히 (USB 원본이 꽂혀 있으면 매번 나옴)
    move "$dev" "$ver" "$src" "$dst"; [[ -n $dry ]] || rmdir_up "${src%/*}"
   fi
  done <<<"$CATALOG"
@@ -122,6 +140,8 @@ verify(){
  while IFS=$'\t' read -r dev ver path; do
   [[ -n $dev ]] || continue
   d=${path%/*}; m=
+  [[ $dev == @(AD|CWC) && $path == "$PKG_DIR"/* ]] &&   # 압축 풀기 · 복사로 빠진 실행 권한을 다시 (packages 안만)
+   find "$d" -maxdepth 3 -type f \( -name flash_tool -o -name '*.sh' \) ! -perm -u+x -exec chmod u+x {} + 2>/dev/null
   case $dev in
    AD)  [[ -x $path ]] || m='flash_tool 실행 권한 없음'
         [[ -n $m || -n $(find "$d" -maxdepth 1 -name '*.ext4' -print -quit) ]] || m='이미지(.ext4) 없음';;
@@ -159,7 +179,7 @@ prepare(){
  pkg_dirs; printf 'P\t33\t폴더 준비 완료 · %s\n' "${PKG_DIR/#"$HOME"/\~}"
  if updates_busy; then printf 'P\t60\t업데이트 진행 중 · 정리 건너뜀\n'
  else
-  printf 'P\t35\t폴더 정리 중\n'
+  printf 'P\t35\t폴더 정리 중 · 다른 디스크(USB)는 복사라 오래 걸릴 수 있음\n'
   out=$(organize auto); moved=$(grep -c '→' <<<"$out")
   grep '건너뜀' <<<"$out" | sed 's/^ *//' | while IFS= read -r l; do printf 'R\tinfo\t%s\n' "$l"; done
   ((moved)) && { unset CATALOG; XP2_FRESH=1 cat_get; }

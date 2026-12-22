@@ -1442,8 +1442,8 @@ class App(Gtk.Window):
             line = stream.read_line_finish_utf8(res)[0]
         except GLib.Error:
             line = None
-        if line is None:  # 끝
-            self.prepared()
+        if line is None:  # 끝 — 90초가 지나 화면이 먼저 넘어갔으면(USB 복사 등) 끝난 결과로 목록만 다시
+            self.rescan() if self.prep_done else self.prepared()
             return
         kind, _, rest = line.partition("\t")
         a, _, b = rest.partition("\t")

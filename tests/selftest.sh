@@ -127,10 +127,26 @@ HOME=$T/h2 XP2_ROOTS="$Y $P" XP2_PKG_DIR=$P "$X" organize >/dev/null
 HOME=$T/h2 XP2_ROOTS="$Y $P" XP2_PKG_DIR=$P "$X" organize | grep -q '이미 정리됨' || { echo "FAIL organize: 두 번째는 할 일 없음"; exit 1; }
 # prepare (앱 시작 화면): 넣는 곳 폴더 자동 생성 → 같은 디스크 패키지 정리 → 검수
 Q=$T/pk3; mkdir -p "$T/s3/0.9.0 Version/a/PCAT_BIN_DIR" "$T/s3/0.9.0 Version/b"
-install -m755 /dev/null "$T/s3/0.9.0 Version/a/flash_tool"; : >"$T/s3/0.9.0 Version/a/x.ext4"   # 정상 AD
+install -m644 /dev/null "$T/s3/0.9.0 Version/a/flash_tool"; : >"$T/s3/0.9.0 Version/a/x.ext4"   # 정상 AD · 압축 풀며 실행 권한이 빠진 경우
 install -m755 /dev/null "$T/s3/0.9.0 Version/b/ff_all.sh"                                       # 이미지 없는 IVI
 pp=$(HOME=$T/h2 XP2_ROOTS="$T/s3 $Q" XP2_PKG_DIR=$Q "$X" prepare)
 for d in AD IVI CWC MCU NAV PCAT; do [[ -d $Q/$d ]] || { echo "FAIL prepare: $d 폴더 생성"; exit 1; }; done
 [[ -x $Q/AD/0.9.0/a/flash_tool && -f $Q/AD/0.9.0/README.md ]] || { echo "FAIL prepare: 정리 · 버전 폴더"; echo "$pp"; exit 1; }
 grep -qP '^R\tok\tAD v0.9.0 · 정상' <<<"$pp" && grep -qP '^R\twarn\tIVI v0.9.0 · 이미지' <<<"$pp" && grep -qP '^P\t100\t' <<<"$pp" || { echo "FAIL prepare: 검수"; echo "$pp"; exit 1; }
+# 버전 없는 폴더: 파일 안의 버전으로 (MCU 이미지 · IVI image.info) · MCU 는 이미지만 옮기고 섞인 다른 파일은 그대로
+W=$T/raw; mkdir -p "$W/새 폴더 2026.12.01" "$W/ivi/image" "$T/pk5"
+printf 'xx_26X_AB.v1.4.0-rc2\0yy' >"$W/새 폴더 2026.12.01/GrayVIP_IVT_XVC_N01_Blob.bin"; : >"$W/새 폴더 2026.12.01/메모.txt"
+install -m755 /dev/null "$W/ivi/image/ff_all.sh"; printf 'Android ID: 26X_AB.v2.1.0\n' >"$W/ivi/image/image.info"; : >"$W/ivi/image/a.img"
+cg=$(XP2_ROOTS=$W "$X" catalog)
+grep -qP '^MCU\t1.4.0-rc2\t' <<<"$cg" && grep -qP '^IVI\t2.1.0\t' <<<"$cg" || { echo "FAIL catalog: 파일 안 버전"; echo "$cg"; exit 1; }
+HOME=$T/h2 XP2_ROOTS="$W $T/pk5" XP2_PKG_DIR=$T/pk5 "$X" organize >/dev/null
+[[ -f $T/pk5/MCU/1.4.0-rc2/GrayVIP_IVT_XVC_N01_Blob.bin && -f "$W/새 폴더 2026.12.01/메모.txt" && ! -e $T/pk5/MCU/1.4.0-rc2/메모.txt ]] || { echo "FAIL organize: MCU 이미지만"; find "$T/pk5" "$W"; exit 1; }
+# 다른 디스크(USB 등): 원본은 두고 복사 · 임시 폴더가 남지 않음 (/dev/shm 이 다른 파일시스템일 때만)
+U=/dev/shm/xp2test-$$
+if mkdir -p "$U/0.8.0 Version/a/PCAT_BIN_DIR" 2>/dev/null && [[ $(stat -c %d "$U") != $(stat -c %d "$T") ]]; then
+ install -m755 /dev/null "$U/0.8.0 Version/a/flash_tool"; R2=$T/pk4; mkdir -p "$R2"
+ HOME=$T/h2 XP2_ROOTS="$U $R2" XP2_PKG_DIR=$R2 "$X" organize auto >/dev/null
+ ok=0; [[ -x $R2/AD/0.8.0/a/flash_tool && -e "$U/0.8.0 Version/a/flash_tool" && -z $(find "$R2" -name '.xp2-copy-*') ]] && ok=1
+ rm -r -- "$U"; ((ok)) || { echo "FAIL organize: 다른 디스크 복사"; find "$R2"; exit 1; }
+fi
 echo "selftest OK"
