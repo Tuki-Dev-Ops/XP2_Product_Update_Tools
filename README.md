@@ -36,6 +36,12 @@ cd XP2_Product_Update_Tools
 빌드가 끝나면 실행 파일 하나(`dist/start_update`)가 만들어지고, 같은 PC에는 바로 설치됩니다.
 다른 PC에는 이 `start_update` 파일만 복사하면 됩니다.
 
+### 2. 업데이트 파일 넣기
+
+받은 업데이트 파일은 저장소의 **`packages/`** 폴더에 장비별로 넣습니다 (`AD/` · `IVI/` · `CWC/` · `MCU/` · `NAV/` · `PCAT/`).
+폴더마다 `README.md` 에 무엇을 어떻게 넣는지 적혀 있습니다. 넣은 뒤 앱의 **rescan** 을 누르면 TARGET VER 목록에 나옵니다.
+홈 폴더나 USB 어디에 두어도 파일 내용으로 장비 · 버전을 알아내지만, `packages/` 에 두면 정리가 쉽습니다.
+
 ### 2. 실행
 
 ```bash

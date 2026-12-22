@@ -10,25 +10,83 @@ AP_BASE="${AP_BASE:-$HOME/Documents/AP}"          # 그 아래 '<버전> Version
 T32_BIN="${T32_BIN:-$HOME/Documents/T32/bin/pc_linux64}"
 [[ -x $T32_BIN/t32marm64 ]] || { f=$(find "$HOME/Documents" "$HOME" /opt -maxdepth 6 -type f -name t32marm64 -not -path '*/.*' 2>/dev/null | head -1); [[ -n $f ]] && T32_BIN=${f%/*}; }
 APP_VER="1.1.0"
+# 업데이트 파일 넣는 곳: 저장소의 packages/ (build.sh 가 위치를 적어 둠 — 앱은 캐시에서 돌아서 직접 모른다)
+PKG_DIR=${XP2_PKG_DIR:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/xp2console/packages_dir" 2>/dev/null)}
+[[ -d $PKG_DIR ]] || PKG_DIR=$HERE/packages
 
 # Ctrl+C 는 하위 작업만 끊고 메뉴로 돌아온다 (handler trap 은 자식에게 상속되지 않음)
 trap 'echo' INT
 
-# ── 버전 폴더 기반 실행 파일 탐색 ──────────────────────────────
-# 버전 폴더: '<버전> Version' 또는 공백 없는 '<버전>Version' 둘 다
-versions(){ find "$AP_BASE" -mindepth 1 -maxdepth 1 -type d -name '*Version' -printf '%f\n' 2>/dev/null | sed -E 's/[ _]?Version$//' | sort -uV; }
-vdir(){ local s; for s in " " "_" ""; do [[ -d "$1/$2${s}Version" ]] && { echo "$1/$2${s}Version"; return; }; done; echo "$1/$2 Version"; }   # '0.6.3 Version' · '0.6.3_Version' · '0.6.3Version'
-# newest <폴더> <find 조건...> : 하위 버전 폴더명(…v0.7.1.1-003) 기준 최신 1개
-newest(){ local d=$1; shift; [[ -d $d ]] && find "$d" -type f "$@" 2>/dev/null | sort -V | tail -1; }
-resolve(){
- [[ -n ${VER:-} && -d $(vdir "$AP_BASE" "$VER") ]] || VER=$(versions | tail -1)
- AP_ROOT=$(vdir "$AP_BASE" "$VER")
- AD_TOOL=$(newest "$AP_ROOT/AD" -name flash_tool -perm -u+x)
- CWC_TOOL=$(newest "$AP_ROOT/CWC" -name flash_full_image.sh -perm -u+x)   # shortcut: nand 스크립트만 있는 구 패키지는 미지원 — 필요해지면 추가
- IVI_SCRIPT=$(newest "$AP_ROOT/IVI" -name 'ff_all*.sh')
+# ── 업데이트 파일 카탈로그: PC 마다 폴더 구조가 달라도 파일 자체로 장비 · 버전을 알아낸다 ──
+# 한 줄 = 장비\t버전\t경로   (AD=flash_tool · CWC=flash_full_image.sh · IVI=ff_all*.sh · MCU=이미지가 든 폴더)
+# 버전: 패키지 이름의 '.v0.7.1.1-003' · '.v0.6.3-rc11-001' → 없으면 가장 깊은 폴더 이름의 '0.7.1.1'
+pkg_ver(){
+ local p=$1 i cs re1='\.v([0-9]+(\.[0-9]+)+(-rc[0-9]+)?)' re2='(^|[^0-9.])v?([0-9]+(\.[0-9]+){1,3}(-rc[0-9]+)?)([^0-9.]|$)'
+ [[ $p =~ .*$re1 ]] && { echo "${BASH_REMATCH[1]}"; return; }
+ IFS=/ read -ra cs <<<"$p"
+ for ((i=${#cs[@]}-1; i>=0; i--)); do [[ ${cs[i]} =~ $re2 ]] && { echo "${BASH_REMATCH[2]}"; return; }; done
 }
-# 패키지 폴더명에 선택 버전(v0.7.1.1)이 없으면 경고 — 다른 버전 파일을 잘못 넣은 경우
-vtag(){ [[ -z $1 ]] && return; [[ $1 == *"v$VER"* ]] && printf '%s' "${1#$AP_ROOT/}" || printf '%s%s  (! v%s 아님)%s' "${1#$AP_ROOT/}" "$AMBER" "$VER" "$RESET"; }
+# 패키지 이름 (메뉴 표시용): '.v<버전>' 이 든 가장 깊은 폴더, 없으면 바로 위 폴더
+pkg_name(){ local i cs; IFS=/ read -ra cs <<<"$1"; for ((i=${#cs[@]}-1; i>=0; i--)); do [[ ${cs[i]} == *.v[0-9]* ]] && { echo "${cs[i]}"; return; }; done; cs=${1%/*}; echo "${cs##*/}"; }
+# ap_kind <패키지 폴더>: AD · CWC 둘 다 flash_tool · flash_full_image.sh 가 있어 '안에 든 것' 으로 구분
+#   CWC = nand 스크립트(flash_nand_only_linux.sh) · sa525 이미지,  AD = PCAT_BIN_DIR · fastboot_42dot · flash_yocto_image.sh · sa8650 이미지
+#   내용으로 모르면 경로(AD · CWC 폴더, 패키지 이름)로
+ap_kind(){
+ local d=$1 p=${1,,}
+ if [[ -n $(find "$d" -maxdepth 3 \( -name flash_nand_only_linux.sh -o -iname '*sa525*' \) -print -quit 2>/dev/null) ]]; then echo CWC
+ elif [[ -n $(find "$d" -maxdepth 1 \( -name PCAT_BIN_DIR -o -name 'fastboot_42dot*' -o -name flash_yocto_image.sh -o -iname '*sa8650*' -o -name 'part_abl_*' \) -print -quit 2>/dev/null) ]]; then echo AD
+ elif [[ $p =~ /cwc/|sa525|image-mini ]]; then echo CWC
+ elif [[ $p =~ /ad/|adas|sa8650|image-ext ]]; then echo AD
+ fi
+}
+cat_dev(){
+ case ${1##*/} in
+  ff_all*.sh) echo IVI;;
+  flash_tool) [[ $(ap_kind "${1%/*}") == AD ]] && echo AD;;               # AD 의 대표 파일
+  flash_full_image.sh) [[ $(ap_kind "${1%/*}") == CWC ]] && echo CWC;;    # CWC 의 대표 파일
+  *) echo MCU;;
+ esac
+}
+catalog_scan(){
+ local roots=() f d
+ if [[ -n ${XP2_ROOTS:-} ]]; then read -ra roots <<<"$XP2_ROOTS"; else roots=("$PKG_DIR" "$HOME" "/media/$USER" /mnt); fi
+ find "${roots[@]}" -maxdepth 9 \( -name '.*' -o -name node_modules -o -name snap -o -name __pycache__ \) -prune -o -type f \
+  \( \( \( -name flash_tool -o -name flash_full_image.sh \) -perm -u+x \) -o -name 'ff_all*.sh' \
+     -o -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \) -print 2>/dev/null |
+ while IFS= read -r f; do
+  d=$(cat_dev "$f"); [[ -n $d ]] || continue
+  [[ $d == MCU ]] && f=${f%/*}
+  printf '%s\t%s\t%s\n' "$d" "$(pkg_ver "$f")" "$f"
+ done | sort -u | sort -t$'\t' -k1,1 -k2,2V -k3,3V
+}
+# 5초마다 도는 상태 점검이 매번 PC 를 뒤지지 않게 30초 캐시 (XP2_FRESH=1 이면 새로)
+catalog(){
+ local c=${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/catalog.tsv
+ [[ -n ${XP2_ROOTS:-} ]] && { catalog_scan; return; }
+ if [[ -z ${XP2_FRESH:-} && -f $c ]] && (( $(date +%s) - $(stat -c %Y "$c") < 30 )); then cat "$c"; return; fi
+ mkdir -p "${c%/*}"; catalog_scan >"$c.$$" && mv "$c.$$" "$c"; cat "$c"
+}
+# newest <폴더> <find 조건...> : 그 폴더 아래 조건에 맞는 최신 파일 1개 (T32 이미지 등)
+newest(){ local d=$1; shift; [[ -d $d ]] && find "$d" -type f "$@" 2>/dev/null | sort -V | tail -1; }
+cat_get(){ [[ -n ${CATALOG+x} ]] || CATALOG=$(catalog); }
+dev_find(){ cat_get; awk -F'\t' -v d="$1" '$1==d{print $3}' <<<"$CATALOG"; }            # 장비의 모든 파일 (버전순)
+dev_vers(){ cat_get; awk -F'\t' -v d="$1" '$1==d && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
+# dev_at <장비> <버전>: 그 버전 파일. 정확히 같은 버전이 없으면 0.6.3 ↔ 0.6.3-rc11 처럼 같은 계열
+dev_at(){
+ cat_get; local f
+ f=$(awk -F'\t' -v d="$1" -v v="$2" '$1==d && $2==v{print $3}' <<<"$CATALOG" | tail -1)
+ [[ -n $f || -z $2 ]] || f=$(awk -F'\t' -v d="$1" -v v="$2" '$1==d && (index($2, v"-")==1 || index(v, $2"-")==1){print $3}' <<<"$CATALOG" | tail -1)
+ echo "$f"
+}
+versions(){ cat_get; awk -F'\t' '$1!="MCU" && $2!=""{print $2}' <<<"$CATALOG" | sort -uV; }
+resolve(){
+ cat_get
+ [[ -n ${VER:-} && -n $(dev_at AD "$VER")$(dev_at CWC "$VER")$(dev_at IVI "$VER") ]] || VER=$(versions | tail -1)
+ AD_TOOL=$(dev_at AD "$VER"); CWC_TOOL=$(dev_at CWC "$VER"); IVI_SCRIPT=$(dev_at IVI "$VER")
+ AP_ROOT=$HOME
+}
+# 파일 표시: 홈은 ~ 로. 파일의 버전이 고른 버전과 다르면 경고 — 다른 버전 파일을 잘못 고른 경우
+vtag(){ [[ -z $1 ]] && return; local s=${1/#"$HOME"/\~} v; v=$(pkg_ver "$1"); [[ $v == "$VER" || $v == "$VER"-* || $VER == "$v"-* ]] && printf '%s' "$s" || printf '%s%s  (! v%s 아님)%s' "$s" "$AMBER" "$VER" "$RESET"; }
 
 pause(){ ask 'Enter를 누르면 메뉴로 돌아갑니다' _ || true; }
 err(){ printf '%s  ✖ %s%s\n' "$RED" "$1" "$RESET"; }
@@ -46,14 +104,14 @@ t32_seen(){ journalctl -k -b -q --no-pager -o short -g 'idVendor=0897' 2>/dev/nu
 NAV_IP=10.0.14.0:5555
 NAV_APK=${NAV_APK:-navi42-*.apk}   # 예: navi42-real-release-3.3.2-rc18.apk — 버전이 바뀌어도 찾고, 여러 개면 최근 파일부터
 nav_up(){ timeout 1 bash -c "</dev/tcp/${NAV_IP%:*}/${NAV_IP#*:}" 2>/dev/null; }
-nav_apks(){ find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 -type f -iname "$NAV_APK" -not -path '*/.*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2- | head -9; }
+nav_apks(){ find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 -type f -iname "$NAV_APK" -not -path '*/.*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | cut -f2- | head -9; }
 # IVI 복구(PCAT): 이미지 폴더(0~3 하위 폴더) 또는 압축(*PCAT*.tgz)
 # AP 패키지 · AD 폴더는 빼고 찾는다 — AD(SA8650) 패키지에도 PCAT_BIN_DIR 이 있어 IVI 에 쓰면 안 된다
 PCAT_SKIP=(\( -path "$AP_BASE" -o -name '.*' -o -iname AD \) -prune -o)
 # pcat_roots: prog_firehose_ddr.elf 가 있는 곳의 PCAT 최상위 (단계 폴더 '0_…' 안이면 그 위)
-pcat_roots(){ local f d; find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 8 "${PCAT_SKIP[@]}" -type f -name prog_firehose_ddr.elf -print 2>/dev/null |
+pcat_roots(){ local f d; find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 8 "${PCAT_SKIP[@]}" -type f -name prog_firehose_ddr.elf -print 2>/dev/null |
  while read -r f; do d=${f%/*}; [[ ${d##*/} =~ ^[0-9]+_ ]] && d=${d%/*}; echo "$d"; done | sort -u | head -9; }
-pcat_tgz(){ find "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 "${PCAT_SKIP[@]}" -type f -iname '*PCAT*.tgz' -print 2>/dev/null | head -9; }
+pcat_tgz(){ find "$PKG_DIR" "$HOME/Documents" "$HOME/Downloads" "$HOME/Desktop" -maxdepth 6 "${PCAT_SKIP[@]}" -type f -iname '*PCAT*.tgz' -print 2>/dev/null | head -9; }
 # pcat_role <폴더>: prov · cdt · sail · ufs — 폴더 이름이 먼저, 없으면 파일 내용(provision xml · SAIL_ 라벨 · cdt 라벨)
 pcat_role(){
  local d=$1 x n=0 sail=0 b=${1##*/}
@@ -148,7 +206,7 @@ ok(){ [[ -n $1 && -e $1 ]] && echo 1 || echo 0; }
 run_flash(){
  local name=$1 tool=$2 note=$3
  heading "$name — v$VER  ${tool##*/} ssh"
- [[ -n $tool && -x $tool ]] || { err "$name 실행 파일이 없습니다: $AP_ROOT/$name"; return 1; }
+ [[ -n $tool && -x $tool ]] || { err "$name 업데이트 파일을 PC에서 찾지 못했습니다 (v$VER)"; return 1; }
  printf '  파일  %s\n  %s\n' "$(vtag "$tool")" "$note"
  if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
   ask "대상 v$VER 버전으로 업데이트할까요? [y/N]" a || return 130
@@ -451,7 +509,7 @@ cmd(){ printf '  [CMD] %s\n' "$*"; }   # 실행 직전 명령을 남긴다 — G
 run_ivi(){
  local a fb
  heading "IVI — v$VER  ff_all.sh"
- [[ -n $IVI_SCRIPT && -f $IVI_SCRIPT ]] || { err "IVI ff_all.sh가 없습니다: $AP_ROOT/IVI"; return 1; }
+ [[ -n $IVI_SCRIPT && -f $IVI_SCRIPT ]] || { err "IVI ff_all.sh를 PC에서 찾지 못했습니다 (v$VER)"; return 1; }
  need adb fastboot || return 1
  printf '  파일  %s\n  순서  adb 확인 → 부트로더 전환(화면이 꺼짐) → fastboot 확인 → ff_all.sh\n' "$(vtag "$IVI_SCRIPT")"
  if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
@@ -506,7 +564,7 @@ nand_ok(){ grep -q 'All Finished Successfully' "$1" && ! grep -qE 'Sahara protoc
 run_cwc(){
  local mini=${CWC_TOOL%/*} nand port a m
  heading "CWC — v$VER"
- [[ -n $CWC_TOOL && -x $CWC_TOOL ]] || { err "CWC flash_full_image.sh가 없습니다: $AP_ROOT/CWC"; return 1; }
+ [[ -n $CWC_TOOL && -x $CWC_TOOL ]] || { err "CWC flash_full_image.sh를 PC에서 찾지 못했습니다 (v$VER)"; return 1; }
  nand=$(find "$mini" -type f -name flash_nand_only_linux.sh 2>/dev/null | head -1)
  [[ -n $nand ]] || { err "CWC nand 스크립트가 없습니다: $mini/flash_sa525m-nand-image-bsp"; return 1; }
  printf '  파일  %s\n' "$(vtag "$CWC_TOOL")"
@@ -681,19 +739,11 @@ dev_start(){
  esac
 }
 screen(){ printf '\033[H\033[2J\033[3J\n  %s%s%s  %s%s%s\n\n' "$BOLD" "$1" "$RESET" "$DIM" "$2" "$RESET"; }
-# 장비별 실행 파일 찾기 — resolve() 와 같은 조건, <폴더> 아래 전부
-dev_find(){
- case $1 in
-  AD) find "$2" -path '*/AD/*' -type f -name flash_tool -perm -u+x 2>/dev/null;;
-  CWC) find "$2" -path '*/CWC/*' -type f -name flash_full_image.sh -perm -u+x 2>/dev/null;;
-  IVI) find "$2" -path '*/IVI/*' -type f -name 'ff_all*.sh' 2>/dev/null;;
- esac | sort -V
-}
 dev_get(){ case $1 in AD) echo "$AD_TOOL";; IVI) echo "$IVI_SCRIPT";; CWC) echo "$CWC_TOOL";; esac; }
 # dev_use <장비> <파일>: 그 파일을 쓰고, 화면의 v 표시 · vtag 기준도 그 파일의 버전 폴더로
 dev_use(){
  case $1 in AD) AD_TOOL=$2;; IVI) IVI_SCRIPT=$2;; CWC) CWC_TOOL=$2;; esac
- VER=${2#"$AP_BASE"/}; VER=${VER%%Version/*}; VER=${VER%[ _]}; AP_ROOT=$(vdir "$AP_BASE" "$VER")
+ VER=$(pkg_ver "$2")
 }
 # Version Change: PC 에 있는 버전 폴더를 바로 보여 주고(해당 장비 파일이 없는 버전은 표시만) 맨 아래 Path
 pick_version(){
@@ -701,7 +751,7 @@ pick_version(){
  mapfile -t vs < <(versions)
  screen "$dev  Version Change" "now v$VER"
  for v in "${vs[@]}"; do   # 없는 버전은 번호 없이 위에 — 버튼이 되지 않게
-  if [[ -n $(dev_find "$dev" "$(vdir "$AP_BASE" "$v")" | head -1) ]]; then ok+=("$v"); else printf '  %s%s — %s 없음%s\n' "$DIM" "$v" "$dev" "$RESET"; fi
+  if [[ -n $(dev_at "$dev" "$v") ]]; then ok+=("$v"); else printf '  %s%s — %s 없음%s\n' "$DIM" "$v" "$dev" "$RESET"; fi
  done
  ((${#ok[@]} < ${#vs[@]})) && echo
  for i in "${!ok[@]}"; do item $((i+1)) "${ok[i]}"; done
@@ -714,10 +764,10 @@ pick_version(){
 # Path: 모든 버전 폴더에서 이 장비의 패키지 폴더를 찾아 그중 하나를 고른다
 pick_path(){
  local dev=$1 fs=() i c f
- mapfile -t fs < <(dev_find "$dev" "$AP_BASE")
- screen "$dev  Path" "${AP_BASE/#"$HOME"/\~}"
- ((${#fs[@]})) || { err "$dev 패키지 폴더가 없습니다: $AP_BASE/*/$dev"; pause; return 0; }
- for i in "${!fs[@]}"; do f=${fs[i]#*/$dev/}; item $((i+1)) "${f%%/*}"; done   # 패키지 폴더 이름만 (…v0.7.1.1-003)
+ mapfile -t fs < <(dev_find "$dev")
+ screen "$dev  Path" 'PC 전체'
+ ((${#fs[@]})) || { err "$dev 업데이트 파일을 PC에서 찾지 못했습니다"; pause; return 0; }
+ for i in "${!fs[@]}"; do item $((i+1)) "$(pkg_name "${fs[i]}")"; done   # 패키지 폴더 이름만 (…v0.7.1.1-003)
  ask '선택' c || return 0
  [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#fs[@]} )) || return 0
  dev_use "$dev" "${fs[c-1]}"
@@ -725,7 +775,7 @@ pick_path(){
 dev_menu(){
  local dev=$1 c f
  # 최신 버전에 이 장비가 없으면 장비가 있는 가장 최신 버전으로
- [[ -n $(dev_get "$dev") ]] || { f=$(dev_find "$dev" "$AP_BASE" | tail -1); [[ -n $f ]] && dev_use "$dev" "$f"; }
+ [[ -n $(dev_get "$dev") ]] || { f=$(dev_find "$dev" | tail -1); [[ -n $f ]] && dev_use "$dev" "$f"; }
  # GUI 에서 버전 선택 · Start 확인을 이미 했으면 메뉴 없이 바로 시작
  [[ ${XP2_UPDATE_CONFIRMED:-} == 1 ]] && { dev_start "$dev"; return; }
  while :; do
@@ -799,7 +849,7 @@ XP2 Console v$APP_VER — AD · IVI · CWC · MCU · 진단 · 설정
   -v, --version          버전
   -h, --help             도움말
 
-환경변수: AP_BASE (기본 ~/Documents/AP 의 최신 '<버전> Version')  VER (예: 0.7.1.1)  T32_BIN
+환경변수: XP2_ROOTS (업데이트 파일을 찾을 폴더, 기본 홈 · /media · /mnt)  VER (예: 0.7.1.1)  T32_BIN
 USAGE
 }
 
@@ -824,6 +874,7 @@ PY
  mcu|t32) shift; run_t32 "$@"; exit;;   # 인자 없으면 메뉴, 'RH:ivt RH:gcs XVC:ivt' 면 바로 실행(GUI 선택 화면)
  status) printf '  SW %s  →  %s\n' "$VER" "$AP_ROOT"; status; for f in "$AD_TOOL" "$CWC_TOOL" "$IVI_SCRIPT"; do [[ -n $f ]] && printf '    %s\n' "$(vtag "$f")"; done; exit;;
  versions) versions; exit;;
+ catalog) catalog; exit;;   # 장비\t버전\t경로 — PC 전체에서 찾은 업데이트 파일
  status-kv) KV=1 status; printf 'SW\tok\t%s\t\n' "${VER:-none}"; printf 'FILE\t%s\t%s\t\n' AD "$AD_TOOL" CWC "$CWC_TOOL" IVI "$IVI_SCRIPT"; exit;;
  ad) dev_menu AD; exit;;
  ivi) dev_menu IVI; exit;;

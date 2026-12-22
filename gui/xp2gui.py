@@ -15,6 +15,7 @@ import re
 import shlex
 import signal
 import stat
+import subprocess
 import sys
 import time
 
@@ -41,8 +42,6 @@ VER_FILE = os.path.join(os.path.dirname(LOG_DIR), "installed.json")  # 장비별
 # 장비: (키, 명령, 실행 버튼 문구)
 DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash"), ("MCU", "mcu", "run")]
 DEVICE_KEYS = {key for key, _, _ in DEVICES}
-AP_BASE = os.path.expanduser(os.environ.get("AP_BASE", "~/Documents/AP"))
-MCU_BASE = os.path.expanduser(os.environ.get("MCU_BASE", "~/Documents/MCU"))
 DEVICE_NAMES = {"MCU": "T32"}
 CONSOLE = {"sdv"}  # 대화형 콘솔 작업
 MIRROR = {"vcheck", "ping"}  # 결과 화면(표 · 색)을 터미널 그대로 보여 줄 도구
@@ -253,52 +252,25 @@ def version_sort_key(value):
                  for part in re.split(r"(\d+)", value) if part)
 
 
-def package_versions(device):
-    """사용 가능한 버전 폴더를 CLI 업데이트 검색 규칙에 맞춰 반환."""
-    base = MCU_BASE if device == "MCU" else AP_BASE
-    try:
-        roots = [entry.path for entry in os.scandir(base)
-                 if entry.is_dir() and entry.name.endswith("Version")]  # '<버전> Version' · '<버전>_Version' · '<버전>Version'
-    except OSError:
-        return []
+_CATALOG = None
 
-    versions = []
-    for root in roots:
-        found = False
-        if device == "MCU":
-            try:
-                found = any(
-                    re.fullmatch(r".*IVT_.*_Blob\.bin|GCS_.*_slotA\.elf|mcu-cwc-.*slotA\.elf", name)
-                    for name in os.listdir(root)
-                )
-            except OSError:
-                continue
-        else:
-            wanted = {
-                "AD": ("flash_tool", True),
-                "IVI": ("ff_all", False),
-                "CWC": ("flash_full_image.sh", True),
-            }[device]
-            for directory, _, filenames in os.walk(root):
-                for filename in filenames:
-                    matches = (filename == wanted[0]) if device != "IVI" else (
-                        filename.startswith(wanted[0]) and filename.endswith(".sh")
-                    )
-                    if not matches:
-                        continue
-                    if wanted[1]:
-                        try:
-                            if not os.stat(os.path.join(directory, filename)).st_mode & stat.S_IXUSR:
-                                continue
-                        except OSError:
-                            continue
-                    found = True
-                    break
-                if found:
-                    break
-        if found:
-            versions.append(re.sub(r"[ _]?Version$", "", os.path.basename(root)))
-    return sorted(set(versions), key=version_sort_key)
+
+def catalog(fresh=False):
+    """xp2console catalog: PC 전체에서 찾은 업데이트 파일 [(장비, 버전, 경로)] — 폴더 구조와 무관 (CLI 와 같은 규칙)."""
+    global _CATALOG
+    if fresh or _CATALOG is None:
+        env = dict(os.environ, XP2_FRESH="1") if fresh else None
+        try:
+            out = subprocess.run([CLI, "catalog"], capture_output=True, text=True, timeout=60, env=env).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _CATALOG = [tuple(line.split("\t")) for line in out.splitlines() if line.count("\t") == 2]
+    return _CATALOG
+
+
+def package_versions(device, fresh=False):
+    """그 장비의 업데이트 파일이 있는 버전들 (오래된 것 → 최신)."""
+    return sorted({v for d, v, _ in catalog(fresh) if d == device and v}, key=version_sort_key)
 
 
 def display_version(version):
@@ -1483,10 +1455,11 @@ class App(Gtk.Window):
 
     def get_versions(self, device, refresh=False):
         if refresh or device not in self.version_options:
-            self.version_options[device] = package_versions(device)
+            self.version_options[device] = package_versions(device, refresh)
         return self.version_options[device]
 
     def rescan(self, *_):
+        catalog(fresh=True)  # USB · 새로 복사한 패키지까지 PC 를 다시 뒤진다
         self.version_options.clear()
         self.refresh_status(force=True)
         if self.dev_state.get("NET", ("",))[0] == "ok":
@@ -1824,7 +1797,8 @@ def dash_state(cur, tgt, connected):
         return ("응답 없음", "bad") if connected else ("차량 연결 안 됨", None)
     if not tgt:
         return "타겟 없음", None
-    same = short_ver(cur).lstrip("vV") == str(tgt).lstrip("vV")
+    c, t = short_ver(cur).lstrip("vV"), str(tgt).lstrip("vV")
+    same = c == t or c.startswith(t + "-") or t.startswith(c + "-")  # 0.6.3 폴더 ↔ 차량 0.6.3-rc11
     return ("최신", "ok") if same else ("업데이트 필요", "warn")
 
 

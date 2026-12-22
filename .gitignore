@@ -2,3 +2,7 @@ dist/
 __pycache__/
 *.pyc
 *.log
+# 업데이트 파일은 올리지 않는다 (안내 README 만)
+packages/**
+!packages/**/
+!packages/**/README.md

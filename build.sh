@@ -19,6 +19,9 @@ tar cz xp2console lib tools setup gui assets
 } > "$OUT"
 chmod +x "$OUT"
 
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/xp2console"
+echo "$PWD/packages" > "${XDG_CONFIG_HOME:-$HOME/.config}/xp2console/packages_dir"   # 앱(캐시에서 실행)이 업데이트 파일 넣는 곳을 알도록
 "$OUT" --install >/dev/null   # 다른 PC 와 같은 설치 경로: ~/.local/share/xp2console + 앱 메뉴 · 바탕화면
 echo "✔ $PWD/$OUT  ($(du -h "$OUT" | cut -f1))"
 echo "✔ 앱 메뉴/바탕화면: XP2 Console"
+echo "✔ 업데이트 파일 넣는 곳: $PWD/packages  (폴더별 README 참고)"

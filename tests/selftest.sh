@@ -9,7 +9,7 @@ for v in 0.7.1.1 0.10.0.2; do
   d="$v Version"; [[ $v == 0.10.0.2 ]] && d="${v}_Version"   # '<버전>_Version' 폴더도 같은 버전으로
   mkdir -p "$T/$d/${p%/*}"; install -m755 /dev/null "$T/$d/$p"; done
 done
-export AP_BASE=$T XDG_CONFIG_HOME=$T/cfg
+export AP_BASE=$T XP2_ROOTS=$T XDG_CONFIG_HOME=$T/cfg   # 실제 PC 의 패키지는 섞지 않게
 out=$("$X" status)
 grep -q 'SW 0.10.0.2' <<<"$out" || { echo "FAIL 최신 버전"; exit 1; }
 grep -q 'AD/ext.v0.10.0.2-003' <<<"$out" && grep -q 'CWC/mini.v0.10.0.2-002' <<<"$out" || { echo "FAIL 실행파일"; exit 1; }
@@ -29,6 +29,10 @@ nv=$(printf '1\nn\n' | HOME=$T/h PATH=$T/ab:$PATH "$X" nav 2>&1) && { echo "FAIL
 grep -q '1.*navi42-new.apk' <<<"$nv" && grep -q "파일  $T/h/Documents/nav/navi42-new.apk" <<<"$nv" || { echo "FAIL nav: apk 선택"; exit 1; }
 nv=$(HOME=$T/h NAV_APK='none*.apk' PATH=$T/ab:$PATH "$X" nav 2>&1) && { echo "FAIL nav: apk 없으면 실패"; exit 1; }
 grep -q 'apk를 찾지 못했습니다' <<<"$nv" || { echo "FAIL nav: 없음 안내"; exit 1; }
+# packages/NAV 에 넣은 apk 도 찾는다 (저장소의 '업데이트 파일 넣는 곳')
+mkdir -p "$T/pk/NAV"; : >"$T/pk/NAV/navi42-pkg.apk"
+nv=$(printf '1\nn\n' | HOME=$T/h XP2_PKG_DIR=$T/pk PATH=$T/ab:$PATH "$X" nav 2>&1) || true
+grep -q 'navi42-pkg.apk' <<<"$nv" || { echo "FAIL nav: packages 폴더"; exit 1; }
 # CWC nand 성공 판정: 종료 코드가 아니라 fh_loader 로그 (실제 실패 로그 2026-12-22 11:35 기준)
 eval "$(grep -E '^nand_ok\(\)' "$X")"
 printf '{All Finished Successfully}\n' >"$T/n1"; nand_ok "$T/n1" || { echo "FAIL nand: 성공"; exit 1; }
@@ -95,4 +99,23 @@ head -c 100000 /dev/urandom >"$T/z1"; cp "$T/z1" "$T/z2"
 PATH="$SH:$PATH" gzip -f "$T/z1" && gzip -t "$T/z1.gz" || { echo "FAIL shim: pigz"; exit 1; }
 PATH="$SH:$T/zb:$PATH" gzip -f "$T/z2" 2>/dev/null && gzip -t "$T/z2.gz" || { echo "FAIL shim: gzip 재시도"; exit 1; }
 rc=0; echo x | PATH="$SH:$T/zb:$PATH" gzip -c >/dev/null 2>&1 || rc=$?; [[ $rc == 3 ]] || { echo "FAIL shim: stdin 실패 코드"; exit 1; }
+# 폴더 구조가 PC 마다 달라도: AD/IVI/CWC 폴더 · '<버전> Version' 없이 아무 데나 둔 패키지를 파일로 찾는다
+Z=$T/other; for p in "다운로드/새 폴더/image-ext-sa8650-adas_flash_26X.v1.2.3-001/flash_image-ext/flash_tool" \
+  "work/pkg/image-mini-sa525m_flash_26X.v1.2.3-rc4-002/flash_image-mini/flash_full_image.sh" \
+  "work/pkg/image-mini-sa525m_flash_26X.v1.2.3-rc4-002/flash_image-mini/flash_tool" \
+  "usb/gen4_gvm_26X.v1.2.3-001/image/ff_all.sh" "mcu files/MCU 1.2.3/GrayVIP_IVT_XVC_N01_Blob.bin"; do
+ mkdir -p "$Z/${p%/*}"; install -m755 /dev/null "$Z/$p"; done
+cg=$(XP2_ROOTS=$Z "$X" catalog)
+for want in $'^AD\t1.2.3\t.*새 폴더' $'^CWC\t1.2.3-rc4\t' $'^IVI\t1.2.3\t.*usb/' $'^MCU\t1.2.3\t.*MCU 1.2.3$'; do
+ grep -qP "$want" <<<"$cg" || { echo "FAIL catalog: $want"; echo "$cg"; exit 1; }; done
+[[ $(grep -c '^AD' <<<"$cg") == 1 ]] || { echo "FAIL catalog: CWC 의 flash_tool 을 AD 로 봄"; exit 1; }
+# 이름 · 폴더로 알 수 없는 패키지(버전 폴더 아래 a · b): 안에 든 파일로 AD · CWC 구분
+Y=$T/plain; for p in "2.0.0 Version/a/flash_tool" "2.0.0 Version/a/flash_full_image.sh" "2.0.0 Version/a/PCAT_BIN_DIR/x" \
+  "2.0.0 Version/b/flash_tool" "2.0.0 Version/b/flash_full_image.sh" "2.0.0 Version/b/flash_nand-bsp/flash_nand_only_linux.sh" \
+  "2.0.0 Version/c/ff_all.sh"; do mkdir -p "$Y/${p%/*}"; install -m755 /dev/null "$Y/$p"; done
+cg=$(XP2_ROOTS=$Y "$X" catalog)
+for want in $'^AD\t2.0.0\t.*/a/flash_tool$' $'^CWC\t2.0.0\t.*/b/flash_full_image.sh$' $'^IVI\t2.0.0\t.*/c/ff_all.sh$'; do
+ grep -qP "$want" <<<"$cg" || { echo "FAIL catalog 내용 구분: $want"; echo "$cg"; exit 1; }; done
+[[ $(wc -l <<<"$cg") == 3 ]] || { echo "FAIL catalog 내용 구분: 중복"; echo "$cg"; exit 1; }
+XP2_ROOTS=$Z VER=1.2.3-rc4 "$X" status | grep -q 'image-mini-sa525m_flash_26X.v1.2.3-rc4-002' || { echo "FAIL catalog: 버전 선택"; exit 1; }
 echo "selftest OK"

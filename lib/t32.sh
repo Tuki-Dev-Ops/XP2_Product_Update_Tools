@@ -133,14 +133,15 @@ t32_stage(){
 # ── MCU 메뉴: AD · IVI 와 같은 형태 (1 Start · 2 Version Change · 3 Exit) ─────────────
 MCU_IMG=( \( -name '*IVT_*_Blob.bin' -o -name 'GCS_*_slotA.elf' -o -name 'mcu-cwc-*slotA.elf' \) )
 mcu_has(){ [[ -n $(find "$1" -maxdepth 1 -type f "${MCU_IMG[@]}" 2>/dev/null | head -1) ]]; }
-mcu_dirs(){ find "$MCU_BASE" -type f "${MCU_IMG[@]}" -printf '%h\n' 2>/dev/null | sort -uV; }   # 이미지가 있는 모든 폴더
-mcu_versions(){ find "$MCU_BASE" -mindepth 1 -maxdepth 1 -type d -name '*Version' -printf '%f\n' 2>/dev/null | sed -E 's/[ _]?Version$//' | sort -uV; }
-mcu_label(){ local r=${MCU_ROOT#"$MCU_BASE"/}; r=${r%Version}; echo "${r%[ _]}"; }
-# 고른 버전의 폴더(0.6.3Version · '0.6.3 Version')만 쓴다. 버전을 안 골랐을 때만 이미지가 있는 가장 최신 폴더
+# 이미지 폴더는 PC 어디에 있어도 카탈로그(xp2console catalog)로 찾는다
+mcu_dirs(){ dev_find MCU; }
+mcu_versions(){ dev_vers MCU; }
+mcu_label(){ local v; v=$(pkg_ver "$MCU_ROOT"); echo "${v:-${MCU_ROOT##*/}}"; }
+# 고른 버전의 폴더만 쓴다. 버전을 안 골랐을 때만 이미지가 있는 가장 최신 폴더
 mcu_root_default(){
  local v=${MCU_VER:-$VER} d
- MCU_ROOT=$(vdir "$MCU_BASE" "$v"); mcu_has "$MCU_ROOT" && return 0
- [[ -n $MCU_VER ]] && { err "선택한 버전($MCU_VER)의 MCU 이미지 폴더가 없습니다: $MCU_ROOT"; return 1; }   # 다른 버전 파일로 플래시하지 않게
+ MCU_ROOT=$(dev_at MCU "$v"); [[ -n $MCU_ROOT ]] && mcu_has "$MCU_ROOT" && return 0
+ [[ -n $MCU_VER ]] && { err "선택한 버전($MCU_VER)의 MCU 이미지 폴더를 PC에서 찾지 못했습니다"; return 1; }   # 다른 버전 파일로 플래시하지 않게
  d=$(mcu_dirs | tail -1); [[ -n $d ]] && MCU_ROOT=$d; return 0
 }
 
@@ -157,18 +158,18 @@ mcu_version(){
  local vs=() ok=() ds=() v i c n
  mapfile -t vs < <(mcu_versions)
  screen 'MCU  Version Change' "now $(mcu_label)"
- for v in "${vs[@]}"; do if mcu_has "$(vdir "$MCU_BASE" "$v")"; then ok+=("$v"); else printf '  %s%s — 이미지 없음%s\n' "$DIM" "$v" "$RESET"; fi; done
+ for v in "${vs[@]}"; do if [[ -n $(dev_at MCU "$v") ]]; then ok+=("$v"); else printf '  %s%s — 이미지 없음%s\n' "$DIM" "$v" "$RESET"; fi; done
  ((${#ok[@]} < ${#vs[@]})) && echo
  for i in "${!ok[@]}"; do item $((i+1)) "${ok[i]}"; done
  n=$(( ${#ok[@]} + 1 )); item "$n" 'Path'
  ask '선택' c || return 0
  [[ $c =~ ^[0-9]+$ ]] || return 0
- if (( c >= 1 && c < n )); then MCU_ROOT=$(vdir "$MCU_BASE" "${ok[c-1]}"); return 0; fi
+ if (( c >= 1 && c < n )); then MCU_ROOT=$(dev_at MCU "${ok[c-1]}"); return 0; fi
  (( c == n )) || return 0
  mapfile -t ds < <(mcu_dirs)
- screen 'MCU  Path' "${MCU_BASE/#"$HOME"/\~}"
- ((${#ds[@]})) || { err "MCU 이미지 폴더가 없습니다: $MCU_BASE"; pause; return 0; }
- for i in "${!ds[@]}"; do item $((i+1)) "${ds[i]#"$MCU_BASE"/}"; done
+ screen 'MCU  Path' 'PC 전체'
+ ((${#ds[@]})) || { err "MCU 이미지 폴더를 PC에서 찾지 못했습니다"; pause; return 0; }
+ for i in "${!ds[@]}"; do item $((i+1)) "${ds[i]/#"$HOME"/\~}"; done
  ask '선택' c || return 0
  [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#ds[@]} )) && MCU_ROOT=${ds[c-1]}
  return 0
