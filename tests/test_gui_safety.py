@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as d:
     old = g.VER_FILE
     g.VER_FILE = vf
     try:
-        prev, tgt = Gtk.Label(), Gtk.ComboBoxText()
+        prev, tgt = Gtk.Label(), g.Dropdown()
         fake = types.SimpleNamespace(live_vers={"AD": (prev, tgt)}, target_versions={"AD": "1.3.0"}, car={},
                                      combo_state={}, filling=False, get_versions=lambda k: ["1.2.0", "1.3.0"],
                                      render_dash=lambda: None)

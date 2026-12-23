@@ -25,7 +25,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Vte", "2.91")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango, Vte  # noqa: E402
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, GObject, Pango, Vte  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from progress import LineFeed, Plan, auto_answer, classify, clean, hint, is_input_prompt, options, percentage, secret  # noqa: E402
@@ -78,9 +78,20 @@ CSS = """
                    box-shadow: none; color: @mutedfg; padding: 6px 16px; }
 .hometabs button:hover { color: @fg; }
 .hometabs button:checked { color: @fg; border-bottom-color: @fg; }
-.targetcombo button { background: transparent; background-image: none; border: 1px solid @border; box-shadow: none;
-                      color: @fg; padding: 2px 8px; min-height: 24px; font-size: 11px; font-weight: 700; }
-.targetcombo button:hover { border-color: @fg2; }
+.ddbtn { background: @raised; background-image: none; color: @fg; border: 1px solid alpha(white, 0.06); box-shadow: none;
+         border-radius: 8px; padding: 2px 10px; min-height: 26px; font-size: 12px; font-weight: 600; }
+.ddbtn:hover { background: #3A3A3C; border-color: alpha(white, 0.14); }
+.ddbtn:checked { border-color: alpha(white, 0.24); }
+.ddbtn:disabled, .ddbtn:disabled label { background: @surface; color: @mutedfg; }
+popover.ddpop { background: @surface; border: 1px solid alpha(white, 0.10); border-radius: 12px; padding: 6px;
+                box-shadow: 0 14px 36px alpha(black, 0.65); }
+.dditem { background: transparent; background-image: none; border: none; box-shadow: none; border-radius: 6px;
+          color: @fg2; padding: 6px 14px 6px 8px; min-width: 120px; font-size: 12px; }
+.dditem label { color: @fg2; }
+.dditem:hover { background: alpha(white, 0.08); } .dditem:hover label { color: @fg; }
+.dditem.on label { color: #FFFFFF; font-weight: 700; }
+menu, .menu, .context-menu { background: @surface; color: @fg; border: 1px solid alpha(white, 0.10); padding: 4px; }
+menu menuitem { color: @fg; padding: 6px 12px; } menu menuitem:hover { background: alpha(white, 0.08); }
 .carver { color: @fg; font-size: 12px; font-weight: 700; }
 .doneart { font-family: "Ubuntu Sans Mono", monospace; color: @fg; font-size: 12px; font-weight: 700; padding: 6px 0; }
 window, .main { background: @bg; color: @fg; font-size: 13px; }
@@ -154,24 +165,27 @@ button.stop:hover { color: @bg; background: @red; border-color: @red; }
 .dockmeta { color: @fg2; font-size: 11px; }
 .dockstep { color: @mutedfg; font-size: 11px; }
 
-.jobhead { padding: 18px 26px 12px 26px; border-bottom: 1px solid @line; }
+.jobhead { padding: 22px 30px 18px 30px; border-bottom: 1px solid alpha(white, 0.06); }
 .jobtitle { font-size: 15px; font-weight: 700; color: @green; }
 .state { font-size: 11px; font-weight: 700; color: @mutedfg; }
 .state.run { color: @cyan; } .state.ok { color: @green; }
 .state.fail { color: @red; } .state.wait { color: @amber; } .state.stop { color: @amber; }
-.stats { color: @mutedfg; font-size: 12px; }
+.kpi { margin-right: 34px; }
+.kpicap { color: @faint; font-size: 10px; font-weight: 600; letter-spacing: 1px; }
+.kpival { color: @fg; font-size: 15px; font-weight: 600; }
+.bigpct { color: @fg; font-size: 30px; font-weight: 700; }
+.liveeta { color: @mutedfg; font-size: 11px; }
 .jobnow { color: @mutedfg; font-size: 11px; }
 .pct { color: @green; font-size: 12px; font-weight: 700; }
 .pct.fail { color: @red; }
 .livepct { color: @fg; font-size: 13px; font-weight: 700; }
 .livecommand { color: @cyan; font-size: 11px; }
 
-progressbar trough { min-height: 6px; background: @line; border: 1px solid @border; border-radius: 0; }
-progressbar progress { min-height: 6px; background: @green; border: none; border-radius: 0; }
-progressbar.run progress { background: @green; }
+progressbar trough { min-height: 6px; background: alpha(white, 0.08); border: none; border-radius: 999px; }
+progressbar progress { min-height: 6px; background: #FFFFFF; border: none; border-radius: 999px; }
+progressbar.big trough, progressbar.big progress { min-height: 10px; }
+progressbar.thin trough, progressbar.thin progress { min-height: 4px; }
 progressbar.fail progress { background: @red; }
-progressbar.thin trough, progressbar.thin progress { min-height: 2px; border: none; }
-.scanbar trough { background: transparent; }
 
 list { background: transparent; }
 list row { padding: 0; transition: background-color 120ms ease-out; }
@@ -212,28 +226,23 @@ CSS += """
 .pill { background: @fg; color: #000000; border: none; border-radius: 999px; font-weight: 600; min-width: 72px; }
 .pill:hover { background: #FFFFFF; color: #000000; box-shadow: 0 0 0 4px alpha(white, 0.12); }
 .pill.blocked { background: @raised; color: @mutedfg; }
-.targetcombo button { border-radius: 8px; background: @raised; border: none; }
 .badge { color: @mutedfg; font-weight: 500; font-size: 12px; }
 .badge.ok { color: #FFFFFF; } .badge.warn { color: @amber; } .badge.bad { color: @red; }
 .liverow { border-left: none; border-radius: 10px; padding-left: 10px; padding-right: 10px; }
 .liverow.liverun { background: alpha(white, 0.06); }
 .liverow.livelast { opacity: 0.6; }
-progressbar trough, progressbar progress { border-radius: 999px; }
-progressbar trough { background: @raised; border: none; }
 .statusbar, .sidebar { background: alpha(@surface, 0.92); }
 """
 CSS = "".join(f"@define-color {k} {v};\n" for k, v in T.items()) + CSS
+DOT = os.path.join(HERE, "assets", "dot.png")
 if os.path.exists(MARK):  # 42dot 심볼을 본문 오른쪽 아래 배경에 은은하게 — 표 · 버튼은 그 위에 그대로
-    CSS += ('.mainnb > stack { background-color: @bg;'
-            ' background-image: url("%s"), radial-gradient(circle, alpha(white, 0.05) 1px, transparent 1.6px),'
-            ' radial-gradient(ellipse at top left, alpha(white, 0.07), transparent 55%%),'
-            ' radial-gradient(ellipse at bottom right, alpha(white, 0.04), transparent 50%%);'
-            ' background-size: 340px auto, 26px 26px, 100%% 100%%, 100%% 100%%;'
-            ' background-repeat: no-repeat, repeat, no-repeat, no-repeat;'
-            ' background-position: 96%% 94%%, 0 0, 0 0, 0 0; }\n'  # dot 격자 = 42dot 의 'dot'
-            '.splash { background-image: url("%s"), radial-gradient(circle at center, alpha(white, 0.08), transparent 60%%);'
-            ' background-size: 900px auto, 100%% 100%%; background-repeat: no-repeat; background-position: center, center; }\n'
-            % (GLib.filename_to_uri(MARK), GLib.filename_to_uri(MARK)))
+    # 그라데이션 대신 미리 그린 이미지만: CSS 그라데이션은 다시 그릴 때마다 계산돼 쉬는 동안에도 CPU 를 9% 먹었다
+    CSS += ('.mainnb > stack { background-color: @bg; background-image: url("%s"), url("%s");'
+            ' background-size: auto, auto; background-repeat: no-repeat, repeat;'
+            ' background-position: 96%% 94%%, 0 0; }\n'  # dot 격자 = 42dot 의 'dot'
+            '.splash { background-image: url("%s"); background-size: 900px auto; background-repeat: no-repeat;'
+            ' background-position: center; }\n'
+            % (GLib.filename_to_uri(MARK), GLib.filename_to_uri(DOT), GLib.filename_to_uri(MARK)))
 
 PALETTE = ["#0A0A0A", "#FF4D4D", "#39FF6A", "#FFB020", "#4FC3F7", "#C792EA", "#2EE6D6", "#7FD68F",
            "#2C6236", "#FF7070", "#7CFF9C", "#FFCB5C", "#81D4FA", "#DDB3FF", "#6FF5E8", "#B8F5C4"]
@@ -355,6 +364,58 @@ def fade_in(widget, ms=180):
     GLib.timeout_add(16, step)
 
 
+class Dropdown(Gtk.MenuButton):
+    """커스텀 드롭다운: 버튼 + 어두운 팝오버 목록 (기본 콤보 목록은 테마에 따라 흰 바탕 · 흰 글자로 안 보임).
+    ComboBoxText 와 같은 remove_all · append · set_active_id · get_active_id · 'changed' 만 쓴다."""
+    __gsignals__ = {"changed": (GObject.SignalFlags.RUN_FIRST, None, ())}
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        css(self, "ddbtn")
+        self.items, self.active = [], None
+        box = Gtk.Box(spacing=8)
+        self.lab = label("—")
+        box.pack_start(self.lab, True, True, 0)
+        box.pack_end(Gtk.Image.new_from_icon_name("pan-down-symbolic", Gtk.IconSize.MENU), False, False, 0)
+        self.add(box)
+        self.pop = css(Gtk.Popover(relative_to=self, position=Gtk.PositionType.BOTTOM), "ddpop")
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.pop.add(self.list)
+        self.set_popover(self.pop)
+
+    def _render(self):
+        for child in self.list.get_children():
+            child.destroy()
+        for vid, text in self.items:
+            on = vid == self.active
+            b = css(Gtk.Button(label=("✓  " if on else "    ") + text, relief=Gtk.ReliefStyle.NONE), "dditem", *(["on"] if on else []))
+            b.get_child().set_xalign(0)
+            b.connect("clicked", self._pick, vid)
+            self.list.pack_start(b, False, False, 0)
+        self.list.show_all()
+        self.lab.set_text(dict(self.items).get(self.active, "—"))
+
+    def _pick(self, _b, vid):
+        self.pop.popdown()
+        self.set_active_id(vid)
+
+    def remove_all(self):
+        self.items, self.active = [], None
+        self._render()
+
+    def append(self, vid, text):
+        self.items.append((vid, text))
+        self._render()
+
+    def set_active_id(self, vid):
+        self.active = vid if vid in dict(self.items) else None
+        self._render()
+        self.emit("changed")
+
+    def get_active_id(self):
+        return self.active
+
+
 class Gauge(Gtk.ProgressBar):
     """결정형이면 목표값까지 부드럽게 따라가고, 미정이면 펄스."""
 
@@ -363,15 +424,20 @@ class Gauge(Gtk.ProgressBar):
         css(self, *classes)
         self.target, self.pulsing = 0.0, False
         self.set_pulse_step(0.06)
-        self.alive = True
+        self.alive, self.timer = True, None
         self.connect("destroy", lambda *_: setattr(self, "alive", False))
-        GLib.timeout_add(30, self._tick)
+
+    def _run(self):  # 움직일 때만 타이머 — 쉬는 게이지는 다시 그리지 않는다
+        if self.alive and not self.timer:
+            self.timer = GLib.timeout_add(30, self._tick)
 
     def set_target(self, f):
         self.pulsing, self.target = False, max(0.0, min(1.0, f))
+        self._run()
 
     def pulse_mode(self):
         self.pulsing = True
+        self._run()
 
     def _tick(self):
         if self.pulsing:
@@ -381,7 +447,12 @@ class Gauge(Gtk.ProgressBar):
             cur = self.get_fraction()
             nxt = self.target if not animations_on() or abs(self.target - cur) < 0.002 else cur + (self.target - cur) * 0.18
             self.set_fraction(nxt)
-        return self.alive  # 탭을 닫아 위젯이 파괴되면 타이머 종료
+            if nxt == self.target:
+                self.timer = None
+                return False
+        if not self.alive:  # 탭을 닫아 위젯이 파괴되면 타이머 종료
+            self.timer = None
+        return self.alive
 
 
 def kill_tree(pid):
@@ -535,18 +606,28 @@ class Job(Gtk.Box):
         top.pack_end(logbtn, False, False, 0)
         head.pack_start(top, False, False, 0)
         self.started = time.strftime("%H:%M:%S")
-        self.stats = label("", "stats")
-        head.pack_start(self.stats, False, False, 0)
 
-        prog = Gtk.Box(spacing=12)
-        self.gauge = Gauge("run")
+        prog = Gtk.Box(spacing=18)
+        self.bigpct = label("—", "bigpct")
+        self.bigpct.set_width_chars(5)
+        self.gauge = Gauge("run", "big")
         self.gauge.set_valign(Gtk.Align.CENTER)
         self.gauge.pulse_mode()
         self.pct = label("", "pct", xalign=1)
         self.pct.set_width_chars(14)
+        prog.pack_start(self.bigpct, False, False, 0)
         prog.pack_start(self.gauge, True, True, 0)
         prog.pack_start(self.pct, False, False, 0)
         head.pack_start(prog, False, False, 0)
+        kpis = Gtk.Box()
+        self.kpi = {}
+        for cap in ("경과", "남은 시간", "완료 예정", "단계", "결과", "시작"):
+            k = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2), "kpi")
+            k.pack_start(label(cap, "kpicap"), False, False, 0)
+            self.kpi[cap] = label("—", "kpival")
+            k.pack_start(self.kpi[cap], False, False, 0)
+            kpis.pack_start(k, False, False, 0)
+        head.pack_start(kpis, False, False, 0)
 
         self.now = label("", "jobnow")
         self.now.set_ellipsize(Pango.EllipsizeMode.END)
@@ -646,6 +727,14 @@ class Job(Gtk.Box):
                 return f"{m[1]}{'/' + m[2] if m[2] else ''} 단계 · {m[3]} 진행 중"
             return f"{self.cur.title.get_text()} 진행 중"
         return "준비 중"
+
+    def eta_text(self):
+        """홈 표 진행률 아래 한 줄: 남은 시간 · 완료 예정 시각 (끝나면 걸린 시간)."""
+        if not self.running:
+            return f"{clock((self.ended or time.time()) - self.start)} 걸림"
+        if self.left is None:
+            return "남은 시간 계산 중"
+        return f"남은 ~{clock(self.left)} · {time.strftime('%H:%M', time.localtime(time.time() + self.left))} 완료 예정"
 
     def pct_text(self):
         """홈 표 PROGRESS: 숫자 % 만."""
@@ -923,18 +1012,15 @@ class Job(Gtk.Box):
     def tick(self):
         if self.running and self.stage and not self.app.closing and not self.closed:
             self.progress()  # 실제 % 가 없는 단계는 시간이 흐르는 대로
-        s = int(time.time() - self.start)
-        c = self.counts
-        rest = ""
-        if self.running and self.left is not None:
-            rest = (f"left <span foreground='{T['fg']}'>~{clock(self.left)}</span>    "
-                    f"eta <span foreground='{T['fg']}'>{time.strftime('%H:%M', time.localtime(time.time() + self.left))}</span>    ")
-        self.stats.set_markup(
-            f"elapsed <span foreground='{T['fg']}'>{s // 60:02d}:{s % 60:02d}</span>    " + rest +
-            f"steps <span foreground='{T['fg']}'>{c['steps']}</span>    "
-            f"pass <span foreground='{T['green']}'>{c['ok']}</span>    "
-            f"fail <span foreground='{T['red'] if c['fail'] else T['fg']}'>{c['fail']}</span>    "
-            f"started <span foreground='{T['fg2']}'>{self.started}</span>")
+        c, left = self.counts, self.left if self.running else None
+        for cap, val in (("경과", clock((self.ended or time.time()) - self.start)),
+                         ("남은 시간", f"~{clock(left)}" if left is not None else ("계산 중" if self.running else "—")),
+                         ("완료 예정", time.strftime("%H:%M", time.localtime(time.time() + left)) if left is not None else "—"),
+                         ("단계", str(c["steps"])), ("결과", f"성공 {c['ok']} · 실패 {c['fail']}"), ("시작", self.started)):
+            self.kpi[cap].set_text(val)
+        self.bigpct.set_text(self.pct_text() if self.pct_text().endswith("%") else "—")
+        if self.running:
+            self.app.sync_job(self)  # 홈 표의 남은 시간도 매초
         return self.running and not self.app.closing and not self.closed
 
     def on_spawn(self, _term, pid, err, *_):
@@ -1076,11 +1162,6 @@ class App(Gtk.Window):
         self.add(stage)
         if os.path.exists(LOGO):
             stage.add_overlay(self.build_intro())
-        # 장비 스캔 중 위에서 내려오는 1px 로딩 바
-        self.scanbar = Gauge("thin", "scanbar")
-        self.scanrev = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=160)
-        self.scanrev.add(self.scanbar)
-        outer.pack_start(self.scanrev, False, False, 0)
 
         root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         overlay = Gtk.Overlay()
@@ -1108,7 +1189,7 @@ class App(Gtk.Window):
         self.pending, self.kicks, self.monitors = False, set(), []
         self.refresh_status(force=True)
         GLib.idle_add(self.prepare)  # 시작 화면 게이지: 찾기 → 폴더 생성 → 정리 → 검수
-        GLib.timeout_add_seconds(5, self.refresh_status)  # 이벤트가 없는 변화(AD 부팅 등) 대비
+        GLib.timeout_add_seconds(30, self.refresh_status)  # 이벤트가 없는 변화(AD 부팅 등) 대비 — 30초에 한 번
         GLib.timeout_add_seconds(1, self.update_dock)  # 경과 · 남은 시간은 매초
         self.watch()
 
@@ -1310,23 +1391,27 @@ class App(Gtk.Window):
             gauge.set_size_request(120, -1)
             pct = label("—", "livepct", xalign=1)
             pct.set_width_chars(6)
-            progress = Gtk.Box(spacing=8, margin_end=20)
-            progress.pack_start(gauge, True, True, 0)
-            progress.pack_end(pct, False, False, 0)
+            bar = Gtk.Box(spacing=10)
+            bar.pack_start(gauge, True, True, 0)
+            bar.pack_end(pct, False, False, 0)
+            etal = label("", "liveeta")
+            progress = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_end=20, valign=Gtk.Align.CENTER)
+            progress.pack_start(bar, False, False, 0)
+            progress.pack_start(etal, False, False, 0)
             current = label("—", "hint")
             current.set_ellipsize(Pango.EllipsizeMode.END)
             command = label("—", "livecommand")
             command.set_margin_start(16)
             command.set_ellipsize(Pango.EllipsizeMode.END)
             prev = label("—", "hint")
-            tgt = css(Gtk.ComboBoxText(valign=Gtk.Align.CENTER, margin_end=16), "targetcombo")  # 누르면 바로 버전 목록
+            tgt = Dropdown(valign=Gtk.Align.CENTER, margin_end=16)  # 누르면 바로 버전 목록
             tgt.connect("changed", self.on_target, key)
             row = cols((90, label(device_name(key), "key"), False), (130, status, False),
                        (110, prev, False), (150, tgt, False),
                        (270, progress, False), (0, current, True), (220, command, False), (90, go, False))
             card.pack_start(css(row, "trow", "liverow"), False, False, 0)
             self.live_rows[key] = row
-            self.live_views[key] = (status, gauge, pct, current, command)
+            self.live_views[key] = (status, gauge, pct, current, command, etal)
             self.live_vers[key] = (prev, tgt)
             self.live_ver(key)
         return page
@@ -1558,7 +1643,8 @@ class App(Gtk.Window):
         self.update_dock()
         if job.name not in self.live_views or self.live_jobs.get(job.name) is not job:
             return  # 홈 현황 표는 업데이트 장비만 — 도구(Ping · Version Check · SDV)는 작업 탭에만
-        status, gauge, pct, current, command = self.live_views[job.name]
+        status, gauge, pct, current, command, etal = self.live_views[job.name]
+        etal.set_text(job.eta_text())
         self.live_ver(job.name, job)
         text = job.chip.get_text()
         state = ("ok" if text == CHIP["ok"] else "fail" if text.startswith("FAILED")
@@ -1616,8 +1702,8 @@ class App(Gtk.Window):
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
 
     def kick(self):
-        """이벤트 묶음마다 0.4 · 2 · 5 · 10 · 20초 뒤 점검 — adb · fastboot · VLAN 뒤 차량 응답은 늦게 준비된다."""
-        for ms in (400, 2000, 5000, 10000, 20000):
+        """이벤트 묶음마다 1 · 10초 뒤 점검 — adb · fastboot · VLAN 뒤 차량 응답은 늦게 준비된다 (나머지는 30초 주기)."""
+        for ms in (1000, 10000):
             if ms not in self.kicks:
                 self.kicks.add(ms)
                 GLib.timeout_add(ms, self.kicked, ms)
@@ -1646,8 +1732,6 @@ class App(Gtk.Window):
             self.pending = True  # 점검 중에 온 이벤트는 끝난 뒤 한 번 더
             return True
         self.scanning = True
-        self.scanbar.pulse_mode()
-        self.scanrev.set_reveal_child(True)
         # IVI 플래시 중엔 fastboot 점검이 USB 를 다툴 수 있어 가벼운 점검(LIGHT: IVI 줄 생략)
         launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
         if busy:
@@ -1656,7 +1740,6 @@ class App(Gtk.Window):
             proc = launcher.spawnv([CLI, "status-kv"])
         except GLib.Error as error:
             self.scanning = False
-            self.scanrev.set_reveal_child(False)
             self.sb_right.set_text(f"status check failed: {error.message}")
             return True
         proc.communicate_utf8_async(None, None, self.on_status)
@@ -1666,7 +1749,6 @@ class App(Gtk.Window):
         if self.closing:
             return
         self.scanning = False
-        self.scanrev.set_reveal_child(False)
         if self.pending:
             self.pending = False
             GLib.idle_add(lambda: (self.refresh_status(force=True), False)[1])
@@ -1711,6 +1793,9 @@ class App(Gtk.Window):
                 restyle(b, "blocked" if blocked(state) else None, ("blocked",))  # 흐리게만 — 누르면 이유를 알려 준다 (open_job)
                 b.set_tooltip_text(f"실행 불가 — {why or val}" if blocked(state) else f"{key} · {val} — {why}" if why else f"{key} · {val}")
         self.log_status(seen)
+        if time.time() - getattr(self, "refresh_logged", 0) >= 29:  # 30초에 한 번만
+            self.refresh_logged = time.time()
+            self.term_log("info", "Scan", "REFRESH", "장비 상태 갱신")
         net = self.dev_state.get("NET", ("",))[0]
         if net == "ok" and (net_before != "ok" or self.car_due):
             self.fetch_car()  # OBD 로 차량이 막 잡혔을 때 (또는 업데이트 끝나 미뤄 둔 것)
@@ -1731,7 +1816,7 @@ class App(Gtk.Window):
         self.homesub.set_text(f"scan {now}")
         running = sum(j.running for j in self.jobs())
         self.sb_left.set_text(f"SW {sw}")
-        mode = "live usb · net" if self.monitors else "auto-scan 5s"
+        mode = "live usb · net · 30s" if self.monitors else "auto-scan 30s"
         self.sb_right.set_text(f"jobs {running}    {mode}    last {now}")
 
     # ── 작업 탭 ─────────────────────────────────────────────
@@ -1845,7 +1930,7 @@ class App(Gtk.Window):
         if self.live_jobs.get(job.name) is job:
             self.live_jobs.pop(job.name)
             if self.live_views.get(job.name):
-                status, _, _, current, _ = self.live_views[job.name]
+                status, _, _, current, _, _ = self.live_views[job.name]
                 status_text = status.get_text()
                 if status_text != CHIP["ok"] and not status_text.startswith("FAILED"):
                     status.set_text(CHIP["stop"])
@@ -1887,13 +1972,10 @@ ANIM = """
 * { transition-duration: 180ms; transition-timing-function: ease-out; }
 @keyframes appear { from { opacity: 0; } to { opacity: 1; } }
 @keyframes breathe { from { opacity: 1; } to { opacity: 0.4; } }
-@keyframes glow { from { opacity: 1; } to { opacity: 0.75; } }
 @keyframes rise { from { opacity: 0; letter-spacing: 6px; } to { opacity: 1; letter-spacing: 0px; } }
 .row, .trow, .step, .dockrow, .section, .thead, .h1, .jobhead, .inbar, tooltip { animation: appear 320ms ease-out; }
 .doneart { animation: rise 700ms ease-out; }
 .introsub { animation: appear 900ms ease-out; }
-.state.run, .state.wait, .tag.run, .tag.wait, .dot.warn, .inq { animation: breathe 900ms ease-in-out infinite alternate; }
-.liverow.liverun { animation: glow 1400ms ease-in-out infinite alternate; }  /* 행 전체라 약하게 */
 .dot.bad, .st.bad { animation: breathe 1100ms ease-in-out 3 alternate; }
 .state.ok, .state.fail, .tag.ok, .tag.fail, .st.ok, .dot.ok, .pct, .targetver { animation: appear 400ms ease-out; }
 """
