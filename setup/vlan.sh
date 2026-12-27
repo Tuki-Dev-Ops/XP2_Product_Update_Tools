@@ -50,7 +50,9 @@ sudo -v || die 'sudo 인증에 실패했습니다.'
 
 if [[ -n ${Y:-} ]]; then
   BK=/etc/netplan-backup-$(date +%Y%m%d_%H%M%S); sudo cp -a /etc/netplan "$BK"; echo "  백업: $BK"
-  sudo rm -f /etc/netplan/99-vlan.yaml                                                     # 구 VLAN 설정과 충돌 방지
+  for f in /etc/netplan/99-vlan.yaml /etc/netplan/*vlan129*.yaml; do                      # 구 · 다른 도구가 만든 같은 VLAN 설정과 충돌 방지 (백업에 남음)
+    [[ -e $f && $f != /etc/netplan/99-vlan129.yaml ]] && { echo "  정리: $f"; sudo rm -f "$f"; }
+  done
   printf '%s\n' "$Y" | sudo tee /etc/netplan/99-vlan129.yaml >/dev/null
   sudo chmod 600 /etc/netplan/99-vlan129.yaml
   sudo netplan generate || { sudo rm -rf /etc/netplan; sudo cp -a "$BK" /etc/netplan; die '설정 오류가 있어 백업으로 되돌렸습니다. (변경 없음)'; }

@@ -84,12 +84,16 @@ catalog_scan(){
  awk -F'\t' '{ r[NR]=$0; d[NR]=$1; p[NR]=$3; if ($1=="T32") { t=$3; sub(/\/bin\/pc_linux64$/, "", t); root[t]=1 } }
   END { for (i=1; i<=NR; i++) { keep=1; if (d[i]!="T32" && d[i]!="CMM") for (t in root) if (index(p[i], t "/")==1) keep=0; if (keep) print r[i] } }'
 }
-# 5초마다 도는 상태 점검(status-kv · 앱의 catalog)만 30초 캐시 — 업데이트 메뉴를 열 땐 늘 새로 (옮긴 직후 옛 경로를 쓰지 않게)
+# 주기 상태 점검(status-kv · 앱의 catalog)은 캐시를 바로 쓰고, 5분 넘으면 뒤에서 새로 스캔 (점검이 PC 스캔을 기다리지 않게)
+# 업데이트 메뉴 · 시작 정리 · rescan 은 늘 새로 스캔해 캐시도 갱신
 [[ ${1:-} == @(status-kv|catalog) ]] && XP2_CACHE=1
 catalog(){
  local c=${XDG_CACHE_HOME:-$HOME/.cache}/xp2console/catalog.tsv
  [[ -n ${XP2_ROOTS:-} ]] && { catalog_scan; return; }
- if [[ -n ${XP2_CACHE:-} && -z ${XP2_FRESH:-} && -f $c ]] && (( $(date +%s) - $(stat -c %Y "$c") < 30 )); then cat "$c"; return; fi
+ if [[ -n ${XP2_CACHE:-} && -z ${XP2_FRESH:-} && -f $c ]]; then
+  (( $(date +%s) - $(stat -c %Y "$c") < 300 )) || ( flock -n 9 || exit 0; catalog_scan >"$c.$BASHPID" && mv "$c.$BASHPID" "$c" ) 9>"$c.lock" >/dev/null 2>&1 &
+  cat "$c"; return
+ fi
  mkdir -p "${c%/*}"; catalog_scan >"$c.$$" && mv "$c.$$" "$c"; cat "$c"
 }
 # newest <폴더> <find 조건...> : 그 폴더 아래 조건에 맞는 최신 파일 1개 (T32 이미지 등)
@@ -320,7 +324,7 @@ status(){
  elif cwc_edl; then dot ok CWC Ready 'EDL 모드 연결됨'
  elif ((c)); then dot warn CWC 'SSH Ready' 'USB 없음 · 네트워크로 eMMC만 가능'
  else dot bad CWC Failed 'CWC USB 또는 OBD 연결 필요'; fi
- if [[ ! -x $T32_BIN/t32marm64 ]]; then dot off MCU 'No Tool' 'T32 프로그램 없음'
+ if [[ ! -x $T32_BIN/t32marm ]]; then dot off MCU 'No Tool' 'T32 프로그램 없음'
  elif grep -qi ' 0897:' <<<"$usb"; then if pgrep -x t32marm >/dev/null; then dot ok MCU Ready 'Lauterbach 연결됨 · PowerView 실행 중'; else dot ok MCU Ready 'Lauterbach 연결됨'; fi
  else l=$(t32_seen); dot bad MCU Failed "Lauterbach 연결 필요${l:+ · 마지막 인식 $l}"; fi
 }
@@ -389,6 +393,9 @@ ensure_vlan(){
  dev=$(vlan_dev)
  case $dev in *.129|vlan129) printf '%s  [+] VLAN 129 OK (%s)%s\n' "$GREEN" "$dev" "$RESET";;
   *) err "VLAN을 설정했지만 10.0.x 경로가 ${dev:-없습니다} — OBD 케이블을 확인하세요."; return 1;; esac
+ # 막 올린 VLAN 은 링크 · AD ssh 가 늦게 준비된다 — 바로 시작하면 flash_tool 이 접속 실패 (최대 30초 대기)
+ local i; for i in {1..30}; do probe 10.0.11.0 || probe 10.0.12.0 && return 0; ((i == 1)) && printf '  AD 응답 대기 (최대 30초)\n'; sleep 1; done
+ printf '%s  [!] AD 응답 없음 — 그대로 진행 (차량 전원 · OBD 케이블 확인)%s\n' "$AMBER" "$RESET"
 }
 run_ad(){
  local rc AD_PREFLIGHT_FAILED=0  # run_flash marks VLAN failure so it does not open AD rescue.
@@ -945,7 +952,7 @@ main(){
   item 2 'IVI' 'adb · fastboot · ff_all.sh' "$(ok "$IVI_SCRIPT")"
   item 3 'CWC' 'adb · EDL nand · emmc' "$(ok "$CWC_TOOL")"
   sect 'DEBUG & 진단'
-  item 4 'MCU' 'RH RR LH XVC CWC' "$(ok "$T32_BIN/t32marm64")"
+  item 4 'MCU' 'RH RR LH XVC CWC' "$(ok "$T32_BIN/t32marm")"
   item 5 'Version Check' 'vcheck · SW 버전 · LBM'
   item 6 'PING XP2' '제어기 9종 연결 확인'
   sect '환경'

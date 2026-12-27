@@ -17,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import gi
@@ -302,10 +303,11 @@ def version_sort_key(value):
 _CATALOG = None
 
 
-def catalog(fresh=False):
-    """xp2console catalog: PC 전체에서 찾은 업데이트 파일 [(장비, 버전, 경로)] — 폴더 구조와 무관 (CLI 와 같은 규칙)."""
+def catalog(fresh=False, reload=False):
+    """xp2console catalog: PC 전체에서 찾은 업데이트 파일 [(장비, 버전, 경로)] — 폴더 구조와 무관 (CLI 와 같은 규칙).
+    fresh: PC 를 다시 스캔 (느림) · reload: CLI 캐시만 다시 읽음 (빠름)"""
     global _CATALOG
-    if fresh or _CATALOG is None:
+    if fresh or reload or _CATALOG is None:
         env = dict(os.environ, XP2_FRESH="1") if fresh else None
         try:
             out = subprocess.run([CLI, "catalog"], capture_output=True, text=True, timeout=60, env=env).stdout
@@ -1559,7 +1561,7 @@ class App(Gtk.Window):
                 self.term_log(st if st in ("ok", "warn") else "info", "Check", "MOVE" if m.startswith("packages") else "WARN" if st == "warn" else "SKIP", m)
         ok = sum(st == "ok" and not m.startswith("packages") for st, m in self.prep_res)
         self.term_log("warn" if warn else "ok", "Check", "READY" if not warn else "PARTIAL", f"업데이트 파일 검수 {ok}개 정상" + (f" · 문제 {len(warn)}개" if warn else ""))
-        catalog(fresh=True)  # 정리로 바뀐 위치 · 버전을 다시 읽어 TARGET VER 목록에
+        catalog(reload=True)  # 정리 직후 CLI 가 새로 스캔해 둔 캐시 — 다시 스캔하지 않는다 (화면 멈춤 방지)
         self.version_options.clear()
         for key, _, _ in DEVICES:
             versions = self.get_versions(key)
@@ -1672,11 +1674,15 @@ class App(Gtk.Window):
         return self.version_options[device]
 
     def rescan(self, *_):
-        catalog(fresh=True)  # USB · 새로 복사한 패키지까지 PC 를 다시 뒤진다
+        # USB · 새로 복사한 패키지까지 PC 를 다시 뒤진다 — 오래 걸릴 수 있어 뒤에서 (화면 멈춤 방지)
+        threading.Thread(target=lambda: (catalog(fresh=True), GLib.idle_add(self.rescanned)), daemon=True).start()
+
+    def rescanned(self):
         self.version_options.clear()
         self.refresh_status(force=True)
         if self.dev_state.get("NET", ("",))[0] == "ok":
             self.fetch_car()
+        return False
 
     # ── 실시간 연결 감지: USB·LAN·시리얼 꽂기/뽑기(udev) · 링크/경로 변화(ip monitor) → 바로 다시 점검
     def watch(self):
@@ -1702,8 +1708,8 @@ class App(Gtk.Window):
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got)
 
     def kick(self):
-        """이벤트 묶음마다 1 · 10초 뒤 점검 — adb · fastboot · VLAN 뒤 차량 응답은 늦게 준비된다 (나머지는 30초 주기)."""
-        for ms in (1000, 10000):
+        """이벤트 묶음마다 1 · 4 · 10 · 20초 뒤 점검 — adb · fastboot · VLAN 뒤 차량 응답은 늦게 준비된다 (나머지는 30초 주기)."""
+        for ms in (1000, 4000, 10000, 20000):
             if ms not in self.kicks:
                 self.kicks.add(ms)
                 GLib.timeout_add(ms, self.kicked, ms)
