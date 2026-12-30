@@ -68,6 +68,8 @@ for p in ("### wait for ssh responsiveness", "### wait for ssh responsiveness.",
 assert is_input_prompt(ssh, "Password before reboot: ")
 assert auto_answer([], "Does the disk layout look correct? (Y/N): ")[0] == "y"
 assert auto_answer([], "Password before reboot: ") is None
+assert auto_answer(["  [AD NEXT] 2", "1. 10.0.11.0"], "Choice: ") == ("2", "AD 다음 대상 → 2 (Sub)")
+assert auto_answer(["1. 10.0.11.0"], "Choice: ") is None  # 첫 실행은 사용자가 고른다
 print("progress OK")
 
 assert percentage("  진행률  81%  580/716") == 81.0

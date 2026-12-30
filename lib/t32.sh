@@ -3,8 +3,9 @@
 T32_ROOT="${T32_ROOT:-$(cd "$T32_BIN/../.." 2>/dev/null && pwd)}"
 MCU_BASE="${MCU_BASE:-$HOME/Documents/MCU}"            # 그 아래 '<버전> Version' (AP 와 같은 버전)
 T32_WORK="$HOME/.cache/xp2console/t32"
-# 실행 파일: 수동 절차와 같이 bin/pc_linux64/t32marm64 (경고만 출력하고 t32marm 을 exec — 프로세스 이름은 t32marm)
-T32_EXE=t32marm64; [[ -x $T32_BIN/$T32_EXE ]] || T32_EXE=t32marm
+# 실행 파일: t32marm (새 TRACE32 는 32/64비트 통합 — t32marm64 는 '없어질 예정' 경고 뒤 t32marm 을 실행). 옛 설치만 t32marm64
+T32_EXE=t32marm; [[ -x $T32_BIN/$T32_EXE ]] || T32_EXE=t32marm64
+T32_STALL="${T32_STALL:-120}"                          # 연결 단계가 이만큼 그대로면 멈춘 것
 T32_TIMEOUT="${T32_TIMEOUT:-2400}"                      # 25MB IVT blob 을 JTAG 로 쓰는 시간 여유
 # 가이드의 T32 스크립트 — 기본 위치에 없으면 TRACE32 폴더 아래 XP2_cmm 에서 찾는다
 # 그래도 없으면 PC 스캔에서 찾은 XP2_cmm 폴더들 (TRACE32 와 따로 복사해 둔 PC)
@@ -14,28 +15,24 @@ t32_cmm_path(){
  [[ -n $r ]] || r=$(dev_find CMM | while IFS= read -r d; do find "$d" -type f -name "${1##*/}" 2>/dev/null; done | sort | head -1)
  echo "$r"
 }
-GCS_CMM=$(t32_cmm_path XP2_cmm/Gcs/s32k3.cmm)            # GCS K (가이드: s32k3.cmm) — S32K3x4 · ReProgram.ALL + /DIFF 검증
 CWC_CMM=$(t32_cmm_path s32k358_test.cmm)                  # CWC: s32k358_test.cmm (S32K358 · JTAG) — 0x400000–0xBFFFFF erase
-IVT_CMM=$(t32_cmm_path XP2_cmm/ivt/deploy/Write_IVT_Blob.cmm)  # XVC · GCS N (가이드: GrayVIP_StartGrayVIPMenu.cmm 의 [Write IVT] 버튼이 부르는 스크립트)
-T32_ALL=(XVC RR RH LH CWC)   # 가이드 순서: XVC → RR K → RR N → RH K → RH N → LH K → LH N → CWC
+IVT_CMM=$(t32_cmm_path XP2_cmm/ivt/deploy/Write_IVT_Blob.cmm)  # XVC (가이드: GrayVIP_StartGrayVIPMenu.cmm 의 [Write IVT] 버튼이 부르는 스크립트)
+T32_ALL=(XVC CWC)   # 가이드 순서: XVC → CWC (GCS RH · RR · LH 는 업데이트에서 뺐다)
 
-# t32_plan <대상> → "kind<TAB>이미지" 줄들 (GCS 는 S32N IVT → S32K324 순)
+# t32_plan <대상> → "kind<TAB>이미지" 줄
 t32_plan(){
  local m=$MCU_ROOT
  case $1 in
-  RH|RR|LH) printf 'gcs\t%s\n' "$(newest "$m" -name "GCS_*_$1_slotA.elf")"      # K 먼저, 그다음 N (가이드)
-            printf 'ivt\t%s\n' "$(newest "$m" -name "*IVT_GCS_*$1_Blob.bin")";;
   XVC) printf 'ivt\t%s\n' "$(newest "$m" -name '*IVT_XVC*_Blob.bin')";;
   CWC) printf 'cwc\t%s\n' "$(newest "$m" -name 'mcu-cwc-*slotA.elf')";;
  esac
 }
 t32_ready(){ local k f; while IFS=$'\t' read -r k f; do [[ -n $f ]] || return 1; done < <(t32_plan "$1"); }
-t32_chip(){ case $1 in ivt) echo 'N';; gcs) echo 'K';; cwc) echo 'CWC';; esac; }
+t32_chip(){ case $1 in ivt) echo 'N';; cwc) echo 'CWC';; esac; }
 # 단계마다 연결할 디버그 케이블 (가이드)
 t32_hint(){
  case $2 in
   ivt) if [[ $1 == XVC ]]; then echo '조수석 — A sample: XVC 또는 HPVC JTAG · B sample: S32N(노란색) JTAG'; else echo "$1 S32N JTAG"; fi;;
-  gcs) echo "$1 S32K JTAG";;
   cwc) echo '운전석 회색 커넥터';;
  esac
 }
@@ -49,18 +46,8 @@ t32_cmm(){
  echo '; xp2console 생성 — 매 실행마다 다시 만들어짐'
  printf '%s\n' 'ON ERROR GOTO xp2_start' 'WinCLEAR' 'xp2_start:'   # TRACE32 시작 팝업(Welcome 등) 모두 닫기 — 실패해도 그냥 진행
  echo 'ON ERROR GOTO xp2_fail'
- # 연결 칩 확인: 다른 칩 계열로 확실히 읽힐 때만 막는다 (못 읽거나 애매하면 경고만 하고 진행)
- local bad; case $kind in
-  ivt) bad='STRing.SCAN(CPU(),"S32K",0)!=-1';;                                          # N 자리에 K 선
-  gcs) bad='(STRing.SCAN(CPU(),"S32N",0)!=-1)||(STRing.SCAN(CPU(),"S32K358",0)!=-1)';;  # K324 자리에 N · CWC 선
-  cwc) bad='(STRing.SCAN(CPU(),"S32N",0)!=-1)||(STRing.SCAN(CPU(),"S32K32",0)!=-1)';;   # K358 자리에 N · GCS K 선
- esac
- s "check cable (expect $(t32_chip "$kind"))"
- echo 'ON ERROR GOTO xp2_nodetect'; c 'SYStem.Down'; echo 'SYStem.RESet'; c 'SYStem.DETECT.CPU'; echo 'ON ERROR GOTO xp2_fail'
- w '"[+] detected cpu=" CPU()'
- printf 'IF %s\n  GOTO xp2_wrongcpu\nGOTO xp2_detected\n' "$bad"
- echo 'xp2_nodetect:'; echo 'ON ERROR GOTO xp2_fail'; w '"[!] cpu detect unavailable - continuing"'
- echo 'xp2_detected:'; echo 'SYStem.RESet'   # 가이드 스크립트가 CPU 를 다시 설정하도록 초기화
+ # 선 확인(SYStem.DETECT CPU)은 하지 않는다: 실제 장비에서 한 번도 칩을 못 읽었고, 그 뒤 가이드 스크립트가 연결 단계에서 멈췄다
+ # (DETECT 없이 돌린 업데이트는 성공). 선이 틀리면 가이드 스크립트의 SYStem.Up 이 플래시 전에 실패한다
  case $kind in
   ivt)   # 가이드: GrayVIP_StartGrayVIPMenu.cmm → [Write IVT] → 이미지 선택. 메뉴는 STOP 으로 멈추므로 버튼이 부르는 스크립트를 바로
    s "GrayVIP_StartGrayVIPMenu → [Write IVT] ${img##*/}"
@@ -68,29 +55,23 @@ t32_cmm(){
    w '"[+] IVT blob written @0x10000000"'
    echo 'SYStem.Down'
    w '"[!] system down - power cycle the board to boot the new IVT"';;
-  gcs|cwc)
-   local cmm=$GCS_CMM; [[ $kind == cwc ]] && cmm=$CWC_CMM
+  cwc)
+   local cmm=$CWC_CMM
    local real; real=$(readlink -f "$img" 2>/dev/null || echo "$img")   # 실제 파일 경로 — 따옴표로 감싸 공백('0.6.3 Version')도 그대로
    s "$(t32_chip "$kind") connect + flash declare (${cmm##*/})"
    c "DO \"$cmm\" PREPAREONLY"   # 가이드 스크립트 먼저 실행 (연결 · flash 선언)
    w '"[+] system up  cpu=" CPU()'
    s "flash ${img##*/}"
-   if [[ $kind == gcs ]]; then   # s32k3.cmm 의 YESNO=yes 이후와 동일 (파일 선택 팝업 → 이미지 경로)
-    c 'SYStem.Down'; c 'SYStem.Up'; c 'FLASH.ReProgram.ALL'
-    c "Data.LOAD.auto \"$real\" /MACRO"; c 'FLASH.ReProgram.off'; c "Data.LOAD.auto \"$real\" /DIFF"
-    printf '%s\n' 'IF FOUND()' '  GOTO xp2_verify' 'IF !sYmbol.EXIST(main)' '  GOTO xp2_nosym'
-    w '"[+] FLASH ok (verify)"'
-   else                           # s32k358_test.cmm 의 YESNO=yes 이후와 동일 (SWT_0 watchdog off → 0x400000–0xBFFFFF)
+   # s32k358_test.cmm 의 YESNO=yes 이후와 동일 (SWT_0 watchdog off → 0x400000–0xBFFFFF)
     c 'Data.Set ASD:0x40270000 %Long 0xff000040'
     c 'FLASH.Erase 0x00400000--0x00BFFFFF'; c 'FLASH.ReProgram 0x00400000--0x00BFFFFF'
-    c "Data.LOAD.auto \"$real\""; c 'FLASH.ReProgram OFF'
-    printf '%s\n' 'IF !sYmbol.EXIST(_start)' '  GOTO xp2_nosym'
-    w '"[+] FLASH ok"'
-   fi
+    c "Data.LOAD.auto \"$real\""; c 'FLASH.ReProgram OFF'; c "Data.LOAD.auto \"$real\" /DIFF"   # 쓴 뒤 다시 읽어 검증
+    printf '%s\n' 'IF FOUND()' '  GOTO xp2_verify' 'IF !sYmbol.EXIST(_start)' '  GOTO xp2_nosym'
+    w '"[+] FLASH ok (verify)"'
    w '"[+] image load ok (symbols found)"'
    s 'reset + run'
    printf '%s\n' 'SYStem.Down' 'SYStem.Up' 'SYStem.Option DUALPORT ON' 'SYStem.MemAccess DAP' 'Trace.DISable' 'ETM.OFF' 'ITM.OFF' 'Go.direct main' 'WAIT !STATE.RUN() 10.s'
-   w '"[+] reached main  pc=" Register(PC)'
+   printf '%s\n' 'IF STATE.RUN()' '('; w '"[!] main not reached in 10s - power cycle the board and check it boots"'; printf '%s\n' ')' 'ELSE' '('; w '"[+] reached main  pc=" Register(PC)'; echo ')'   # WAIT 시간만 지난 경우 거짓 도달 기록 안 함
    printf '%s\n' 'Go' 'WAIT 1.s' 'IF STATE.RUN()' '('; w '"[+] state: running"'; printf '%s\n' ')' 'ELSE' '('; w '"[!] state: stopped"'; echo ')'
    echo 'SYStem.Down'
    w '"[+] debugger detached (system down)"';;
@@ -98,8 +79,7 @@ t32_cmm(){
  w '"XP2_DONE OK"'; echo 'QUIT'
  echo 'xp2_verify:'; w '"[-] verify fail - flash differs from image"'; echo 'GOTO xp2_end'
  echo 'xp2_nosym:';  w '"[-] image load fail - entry symbol not found"'; echo 'GOTO xp2_end'
- echo 'xp2_wrongcpu:'; w "\"[-] wrong cable: expected $(t32_chip "$kind"), detected \" CPU()"; w '"XP2_DONE WRONG"'; echo 'QUIT'   # 플래시 전 — PowerView 닫고 선 교체 후 재시도
- echo 'xp2_fail:'; echo 'ON ERROR GOTO xp2_end'   # 저장이 또 실패해도 무한 반복 없이 끝으로
+  echo 'xp2_fail:'; echo 'ON ERROR GOTO xp2_end'   # 저장이 또 실패해도 무한 반복 없이 끝으로
  printf 'AREA.SAVE "%s.area"\n' "$log"   # PowerView 메시지(AREA) 창 → 앱에 원인 표시
  w '"[-] TRACE32 error - see PowerView message line"'
  echo 'xp2_end:';    w '"XP2_DONE FAIL"'; echo 'END'   # END = 중첩 DO 전체 중단 (ENDDO 는 호출한 쪽으로 돌아가 계속 진행됨). PowerView 는 열어 둠
@@ -115,14 +95,20 @@ t32_stage(){
  for l in {1..20}; do pgrep -x t32marm >/dev/null || break; sleep 0.5; done   # 앞 단계 PowerView 종료 대기 (디버거 충돌 방지)
  cmd "( cd $T32_BIN && ./$T32_EXE ${T32_CFG:+-c $T32_CFG }-s $cmm )"
  ( cd "$T32_BIN" && exec setsid "./$T32_EXE" ${T32_CFG:+-c "$T32_CFG"} -s "$cmm" </dev/null >>"$T32_WORK/powerview.out" 2>&1 ) &
+ local last=$SECONDS beat=0 step=
  while [[ -z $res ]]; do
   lines=$(wc -l <"$log")
   if (( lines > n )); then
-   while IFS= read -r l; do [[ $l == XP2_DONE* ]] && { res=${l#XP2_DONE }; break; }; printf '%s\n' "$l"; done < <(sed -n "$((n+1)),${lines}p" "$log")
-   n=$lines
+   while IFS= read -r l; do [[ $l == XP2_DONE* ]] && { res=${l#XP2_DONE }; break; }; [[ $l == *'=== [Step'* ]] && step=$l; printf '%s\n' "$l"; done < <(sed -n "$((n+1)),${lines}p" "$log")
+   n=$lines; last=$SECONDS; beat=0
   elif (( SECONDS - t0 > 8 )) && ! pgrep -x t32marm >/dev/null; then res=GONE
   elif (( SECONDS - t0 > T32_TIMEOUT )); then res=TIMEOUT
-  else sleep 0.5; fi
+  # 연결 단계(가이드 스크립트의 SYStem.Up · SRAM 초기화 WAIT)는 몇 초면 끝난다 — 2분 넘게 그대로면 멈춘 것 (시간 제한 없는 WAIT)
+  elif [[ $step == *connect* ]] && (( SECONDS - last > T32_STALL )); then res=STALL
+  else
+   (( (SECONDS - last) / 60 > beat )) && { beat=$(( (SECONDS - last) / 60 )); printf '  [HOLD] PowerView 작업 중 %d분 — 쓰는 중에는 기다리세요 (Stop 으로 중단)\n' "$beat"; }   # 25MB IVT 쓰기는 길다
+   sleep 0.5
+  fi
  done
  T32_NEXT=$(( $3 + $(grep -c '=== \[Step' "$log") ))
  case $res in
@@ -132,6 +118,8 @@ t32_stage(){
         err "실패했습니다 — PowerView 창은 열어 두었습니다. 메시지를 확인한 뒤 직접 닫으세요. 로그: $log";;
   GONE) err "PowerView가 완료 표시 없이 종료되었습니다: $T32_WORK/powerview.out";;
   TIMEOUT) err "${T32_TIMEOUT}초가 지났습니다 — PowerView 창을 확인하세요.";;
+  STALL) pkill -x t32marm; sleep 2; pkill -9 -x t32marm   # 플래시 전 연결 단계 — 이 업데이트가 띄운 PowerView (시작 전 다른 PowerView 없음을 확인함)
+         err "연결 단계에서 $((T32_STALL / 60))분 넘게 멈췄습니다 (플래시 전) — 보드 전원을 껐다 켜고(IG OFF → ON) JTAG 선을 확인한 뒤 다시 시작하세요.";;
  esac
  return 1
 }
@@ -152,9 +140,9 @@ mcu_root_default(){
 }
 
 mcu_check(){
- [[ -x $T32_BIN/$T32_EXE && -x $T32_BIN/t32marm ]] || { err "TRACE32(t32marm64)가 없습니다: $T32_BIN"; return 1; }
+ [[ -x $T32_BIN/$T32_EXE ]] || { err "TRACE32(t32marm)가 없습니다: $T32_BIN"; return 1; }
  [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || { err 'GUI 세션(DISPLAY)이 없어 PowerView를 띄울 수 없습니다.'; return 1; }
- local n; for n in "GCS_CMM s32k3.cmm" "CWC_CMM s32k358_test.cmm" "IVT_CMM Write_IVT_Blob.cmm"; do
+ local n; for n in "CWC_CMM s32k358_test.cmm" "IVT_CMM Write_IVT_Blob.cmm"; do
   set -- $n; [[ -f ${!1} ]] || { err "TRACE32 스크립트($2)가 없습니다: $T32_ROOT/cmm/XP2_cmm"; return 1; }
  done
 }
@@ -181,9 +169,9 @@ mcu_version(){
  return 0
 }
 
-# Start: 대상 → (RH·RR·LH 면 N/K) → Start/Stop. 호출한 쪽의 plan 배열을 채운다. 취소면 1
+# Start: 대상 → Start/Stop. 호출한 쪽의 plan 배열을 채운다. 취소면 1
 mcu_pick(){
- local i t k f c want ok=() n
+ local i t k f c want ok=() n miss=
  screen 'MCU  Target' "$(mcu_label)"
  for t in "${T32_ALL[@]}"; do if t32_ready "$t"; then ok+=("$t"); else printf '  %s%s — 이미지 없음%s\n' "$DIM" "$t" "$RESET"; fi; done
  ((${#ok[@]})) || { err "업데이트 이미지가 없습니다: $MCU_ROOT"; pause; return 1; }
@@ -193,20 +181,15 @@ mcu_pick(){
  ask '선택' c || return 1
  [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= n )) || return 1
  if (( c == n )); then
-  for t in "${T32_ALL[@]}"; do while IFS=$'\t' read -r k f; do [[ -n $f ]] && plan+=("$t	$k	$f"); done < <(t32_plan "$t"); done
+  for t in "${T32_ALL[@]}"; do while IFS=$'\t' read -r k f; do if [[ -n $f ]]; then plan+=("$t	$k	$f"); else miss+=" $t $(t32_chip "$k")"; fi; done < <(t32_plan "$t"); done
   t=All
  else
-  t=${ok[c-1]}; want='ivt gcs cwc'
-  if [[ $t == @(RH|RR|LH) ]]; then   # GCS는 K(S32K)·N(S32N) JTAG 연결이 따로
-   screen "MCU  $t" "$(mcu_label)"
-   item 1 'K'; item 2 'N'; item 3 'K → N'
-   ask '선택' c || return 1
-   case $c in 1) want=gcs;; 2) want=ivt;; 3) want='gcs ivt';; *) return 1;; esac
-  fi
-  while IFS=$'\t' read -r k f; do [[ " $want " == *" $k "* ]] && plan+=("$t	$k	$f"); done < <(t32_plan "$t")
+  t=${ok[c-1]}
+  while IFS=$'\t' read -r k f; do plan+=("$t	$k	$f"); done < <(t32_plan "$t")
  fi
  screen "MCU  $t" "$(mcu_label)"
  for i in "${!plan[@]}"; do IFS=$'\t' read -r t k f <<<"${plan[i]}"; printf '  %-3s %-3s  %s%s%s\n' "$t" "$(t32_chip "$k")" "$DIM" "${f##*/}" "$RESET"; done
+ [[ -n $miss ]] && printf '\n  %s[!] 이미지가 없어 빠지는 단계:%s — 이 단계는 하지 않습니다.%s\n' "$AMBER" "$miss" "$RESET"
  printf '\n  %s[!] 차량이 A sample인지 B sample인지 먼저 확인하세요.%s\n' "$AMBER" "$RESET"
  if [[ ${XP2_UPDATE_CONFIRMED:-} != 1 ]]; then
   ask '시작할까요? [y/N]' c || return 1
@@ -241,7 +224,7 @@ mcu_run(){
    t32_stage "$k" "$f" "$step"; r=$?
    if (( r == 1 )) && { ! t32_usb || [[ $(usb_sig) != "$sig" ]]; }; then   # 디버거 USB 가 빠졌다 붙음 → 홀드 후 이 단계 다시
     retry_ok n || break
-    hold 'Lauterbach 디버거 USB (0897)' t32_usb
+    hold 'Lauterbach 디버거 USB (0897)' t32_usb || return 130
     pkill -x t32marm; sleep 2   # 실패 메시지용으로 열어 둔 PowerView (이 업데이트가 띄운 것 — 시작 전 다른 PowerView 없음을 확인함)
     wm="연결이 끊겼다 다시 연결됐습니다 — '진행'을 누르면 이 단계부터 다시 시작합니다 ($n/$HOLD_MAX)."
     continue
@@ -255,6 +238,7 @@ mcu_run(){
  done
  printf '\n  완료 %d · 건너뜀 %d / 전체 %d\n' "$done" "$skip" "${#plan[@]}"
  (( done + skip == ${#plan[@]} )) || return 1
+ (( done )) || { printf '%s  [!] 모두 건너뛰어 업데이트한 것이 없습니다.%s\n' "$AMBER" "$RESET"; return 130; }   # 완료로 기록하지 않게
  printf '%s  [!] MCU 업데이트를 모두 마쳤다면 차량을 리셋(비상등 + 트렁크 버튼)한 뒤 AP 업데이트를 진행하세요.%s\n' "$AMBER" "$RESET"
 }
 
@@ -268,7 +252,7 @@ run_t32(){
   mcu_run
   return
  fi
- if (( $# )); then   # 비대화식: 대상:종류 (예: RH:ivt RH:gcs XVC:ivt)
+ if (( $# )); then   # 비대화식: 대상:종류 (예: XVC:ivt CWC:cwc)
   for c in "$@"; do t=${c%%:*} k=${c#*:}
    f2=$(t32_plan "$t" | awk -F'\t' -v k="$k" '$1==k{print $2}')
    [[ -n $f2 ]] || { err "$c 이미지가 없습니다 ($(mcu_label))"; return 1; }

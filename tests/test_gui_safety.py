@@ -151,7 +151,7 @@ J = types.SimpleNamespace(running=True, waiting=None, pct=Gtk.Label(label="2/4 �
                           cur=types.SimpleNamespace(state="run", title=Gtk.Label(label="Step 2/4 · EDL 모드 전환")), last_fail=None)
 assert g.Job.pct_text(J) == "55%" and g.Job.step_text(J) == "2/4 단계 · EDL 모드 전환 진행 중", g.Job.step_text(J)
 J.waiting = object(); assert g.Job.step_text(J).startswith("입력 대기")
-J.running, J.last_fail = False, "fh_loader Could not write"; J.chip.set_text("FAILED · EXIT 1")
+J.running, J.last_fail = False, "fh_loader Could not write"; J.chip.set_text("실패 · 종료 코드 1")
 assert g.Job.step_text(J) == "실패 · fh_loader Could not write"
 J.chip.set_text(g.CHIP["ok"]); J.pct.set_text("100%"); assert (g.Job.step_text(J), g.Job.pct_text(J)) == ("완료", "100%")
 print("live step text OK")

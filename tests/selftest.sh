@@ -34,7 +34,10 @@ mkdir -p "$T/pk/NAV"; : >"$T/pk/NAV/navi42-pkg.apk"
 nv=$(printf '1\nn\n' | HOME=$T/h XP2_PKG_DIR=$T/pk PATH=$T/ab:$PATH "$X" nav 2>&1) || true
 grep -q 'navi42-pkg.apk' <<<"$nv" || { echo "FAIL nav: packages 폴더"; exit 1; }
 # CWC nand 성공 판정: 종료 코드가 아니라 fh_loader 로그 (실제 실패 로그 2026-12-22 11:35 기준)
-eval "$(grep -E '^nand_ok\(\)' "$X")"
+eval "$(sed -n '/^nand_ok()/,/; }$/p' "$X")"
+printf 'fh_loader a\n# fh_loader 주석\nfh_loader b\n' >"$T/nand.sh"   # fh_loader 2단계
+printf '{All Finished Successfully}\n' >"$T/n0"; nand_ok "$T/n0" "$T/nand.sh" && { echo "FAIL nand: 2단계 중 1개만 성공인데 통과"; exit 1; }
+printf '{All Finished Successfully}\n{All Finished Successfully}\n' >"$T/n0"; nand_ok "$T/n0" "$T/nand.sh" || { echo "FAIL nand: 모든 단계 성공"; exit 1; }
 printf '{All Finished Successfully}\n' >"$T/n1"; nand_ok "$T/n1" || { echo "FAIL nand: 성공"; exit 1; }
 printf 'ERROR: function: sahara_main:1269 Sahara protocol error\n{ERROR: WritePort:5619 Could not write\nPress any key to exit\n' >"$T/n2"; nand_ok "$T/n2" && { echo "FAIL nand: Sahara 실패"; exit 1; }
 printf '{All Finished Successfully}\n{ERROR: WritePort:5619 Could not write\n' >"$T/n3"; nand_ok "$T/n3" && { echo "FAIL nand: 중간 실패"; exit 1; }
@@ -65,23 +68,23 @@ M="$T/mcu/0.10.0.2Version"; mkdir -p "$M"
 for f in GCS_K324_M7_RH_slotA.elf GCS_K324_M7_RR_slotA.elf GrayVIP_IVT_GCS_N01RH_Blob.bin GrayVIP_IVT_XVC_N01_Blob.bin mcu-cwc-S32k358_slotA.elf \
          GrayVIP_IVT_GCS_A01LH_Blob.bin; do : >"$M/$f"; done   # A01LH: 가이드 표기(GrayVIP_IVT_GCS_A01RR_Blob.bin) 이름도 찾는지
 B="$T/t32/bin/pc_linux64"; mkdir -p "$B" "$T/t32/cmm/XP2_cmm/ivt/deploy" "$T/t32/cmm/XP2_cmm/Gcs"
-install -m755 /dev/null "$B/t32marm"; install -m755 /dev/null "$B/t32marm64"
+install -m755 /dev/null "$B/t32marm"   # 새 TRACE32 는 t32marm 만 있음
 : >"$T/t32/cmm/XP2_cmm/Gcs/s32k3.cmm"; : >"$T/t32/cmm/s32k358_test.cmm"; : >"$T/t32/cmm/XP2_cmm/ivt/deploy/Write_IVT_Blob.cmm"
 t32=$(bash -c 'source "$1/lib/theme.sh"; newest(){ local d=$1; shift; find "$d" -type f "$@" | sort -V | tail -1; }; err(){ :; }
  T32_BIN=$3 MCU_BASE=$2; source "$1/lib/t32.sh"; MCU_ROOT="$2/0.10.0.2Version"
- t32_plan RH; t32_plan XVC; t32_plan CWC; t32_plan LH; t32_ready RR && echo RR-ready; t32_ready LH || echo LH-missing; t32_cmm gcs /i.elf /l.log 3' _ "${X%/*}" "$T/mcu" "$B")
-# GCS K = 가이드의 s32k3.cmm (ReProgram.ALL → /DIFF 검증)
-for want in 'ivt.*N01RH_Blob' 'gcs.*_RH_slotA.elf' 'ivt.*XVC_N01_Blob' 'cwc.*mcu-cwc-S32k358_slotA.elf' 'ivt.*A01LH_Blob' 'LH-missing' '\[Step 3\]' \
-            'DO ".*/XP2_cmm/Gcs/s32k3.cmm" PREPAREONLY' 'FLASH.ReProgram.ALL' 'Data.LOAD.auto "/i.elf" /DIFF' '\[CMD\] Data.LOAD.auto /i.elf /MACRO' \
-            'SYStem.DETECT.CPU' '^WinCLEAR$' 'S32K358",0)!=-1' '^xp2_wrongcpu:' 'XP2_DONE WRONG'; do
+ t32_plan XVC; t32_plan CWC; t32_plan RH | grep -q . && echo RH-planned; t32_cmm cwc /i.elf /l.log 3' _ "${X%/*}" "$T/mcu" "$B")
+# CWC = 가이드의 s32k358_test.cmm (쓴 뒤 /DIFF 검증) · GCS RH · RR · LH 는 업데이트에서 뺐다
+for want in 'ivt.*XVC_N01_Blob' 'cwc.*mcu-cwc-S32k358_slotA.elf' '\[Step 3\]' \
+            'DO ".*/s32k358_test.cmm" PREPAREONLY' 'Data.LOAD.auto "/i.elf" /DIFF' '^xp2_verify:' '^WinCLEAR$'; do
  grep -q "$want" <<<"$t32" || { echo "FAIL t32: $want"; exit 1; }; done
-grep -q RR-ready <<<"$t32" && { echo "FAIL t32: RR blob 없는데 ready"; exit 1; }
+grep -q RH-planned <<<"$t32" && { echo "FAIL t32: GCS RH 가 아직 업데이트 대상"; exit 1; }
+grep -q 'DETECT' <<<"$t32" && { echo "FAIL t32: 연결 전 CPU DETECT (가이드 스크립트가 멈춤)"; exit 1; }
 [[ $(grep -A4 '^xp2_end:' <<<"$t32" | tail -1) == END ]] || { echo "FAIL t32: 실패 경로 END"; exit 1; }
-# MCU 메뉴(가이드 순서 XVC·RH·CWC): Start → 2 RH → 1 K → 확인 화면(K · RH slotA) → n(Stop). 가짜 TRACE32 트리로 실제 장비/PowerView 안 건드림
+# MCU 메뉴(XVC · CWC): Start → 2 CWC → 확인 화면(CWC slotA) → n(Stop). 가짜 TRACE32 트리로 실제 장비/PowerView 안 건드림
 export T32_BIN=$B MCU_BASE=$T/mcu DISPLAY=${DISPLAY:-:0}
-mc=$(printf '1\n2\n1\nn\n3\n' | "$X" mcu 2>&1) || { echo "FAIL mcu: Stop 후 Exit 는 0"; exit 1; }
-grep -qE 'RH +K +.*GCS_K324_M7_RH_slotA.elf' <<<"$mc" || { echo "FAIL mcu: RH K 선택"; exit 1; }
-grep -q 'LH — 이미지 없음' <<<"$mc" || { echo "FAIL mcu: 없는 대상 표시"; exit 1; }
+mc=$(printf '1\n2\nn\n3\n' | "$X" mcu 2>&1) || { echo "FAIL mcu: Stop 후 Exit 는 0"; exit 1; }
+grep -qE 'CWC +CWC +.*mcu-cwc-S32k358_slotA.elf' <<<"$mc" || { echo "FAIL mcu: CWC 선택"; exit 1; }
+grep -qE '^ *[0-9] +(RH|RR|LH)' <<<"$mc" && { echo "FAIL mcu: GCS 가 메뉴에 남음"; exit 1; }
 "$X" mcu ZZ:ivt >/dev/null 2>&1 && { echo "FAIL mcu: 없는 대상은 실패"; exit 1; }
 "$X" status-kv | grep -q '^MCU' || { echo "FAIL mcu: 상태 키"; exit 1; }
 "$X" status-kv | grep -qP '^NET\t(ok|warn|bad)\t' || { echo "FAIL status: NET 키"; exit 1; }
@@ -90,9 +93,9 @@ grep -q 'LH — 이미지 없음' <<<"$mc" || { echo "FAIL mcu: 없는 대상 �
 mkdir -p "$T/jb"; printf '#!/bin/sh\necho "Dec 21 19:46:18 pc kernel: usb 4-2: New USB device found, idVendor=0897, idProduct=0005"\n' >"$T/jb/journalctl"; chmod +x "$T/jb/journalctl"
 mk=$(PATH=$T/jb:$PATH "$X" status-kv | grep '^MCU')
 [[ $mk != MCU$'\t'bad* ]] || grep -q '마지막 인식 19:46 · 포트 4-2' <<<"$mk" || { echo "FAIL t32: 마지막 인식"; exit 1; }
-# All = 가이드 순서 (XVC → RH K → RH N → CWC), 단계마다 JTAG 연결 안내
-al=$(printf '1\n4\nn\n3\n' | "$X" mcu 2>&1)
-[[ $(grep -oE '^  (XVC|RH|CWC) +(N|K|CWC) ' <<<"$al" | tr -s ' ' | tr '\n' '|') == ' XVC N | RH K | RH N | CWC CWC |' ]] || { echo "FAIL mcu: All 순서"; exit 1; }
+# All = 가이드 순서 (XVC → CWC)
+al=$(printf '1\n3\nn\n3\n' | "$X" mcu 2>&1)
+[[ $(grep -oE '^  (XVC|CWC) +(N|CWC) ' <<<"$al" | tr -s ' ' | tr '\n' '|') == ' XVC N | CWC CWC |' ]] || { echo "FAIL mcu: All 순서"; exit 1; }
 # gzip shim: pigz 정상 · pigz 실패 시 파일이면 gzip 으로 재시도 · 표준입력이면 실패 코드 전달
 SH="${X%/*}/lib/shim"; mkdir -p "$T/zb"; printf '#!/bin/sh\nexit 3\n' >"$T/zb/pigz"; chmod +x "$T/zb/pigz"
 head -c 100000 /dev/urandom >"$T/z1"; cp "$T/z1" "$T/z2"
@@ -163,4 +166,10 @@ if mkdir -p "$U/0.8.0 Version/a/PCAT_BIN_DIR" 2>/dev/null && [[ $(stat -c %d "$U
  ok=0; [[ -x $R2/AD/0.8.0/a/flash_tool && -e "$U/0.8.0 Version/a/flash_tool" && -z $(find "$R2" -name '.xp2-copy-*') ]] && ok=1
  rm -r -- "$U"; ((ok)) || { echo "FAIL organize: 다른 디스크 복사"; find "$R2"; exit 1; }
 fi
+# AD: Main · Sub 둘 다 끝나야 완료 (flash_tool 은 한 번에 한 대상)
+F=$T/adft; mkdir -p "$F"; printf '%s\n' '#!/bin/bash' 'n=$(($(cat cnt 2>/dev/null || echo 0)+1)); echo $n >cnt' \
+ '[[ $n == 3 ]] && ip=10.0.12.0 || ip=10.0.11.0; echo "[x] [$ip]    [Step 5] All Flashing Complete." >flash_tool_$n.log' >"$F/flash_tool"; chmod +x "$F/flash_tool"
+yes y | bash -c 'source <(sed -n "/^run_flash()/,/^}/p" "$1"); source "${1%/*}/lib/theme.sh"; heading(){ :; }; vtag(){ :; }; cmd(){ :; }; err(){ :; }; ensure_vlan(){ :; }; vlan_dev(){ :; }; cc_of(){ :; }; retry_ok(){ :; }
+ XP2_UPDATE_CONFIRMED=1 run_flash AD "$2/flash_tool" x' _ "$X" "$F" >"$F/out" && [[ $(cat "$F/cnt") == 3 ]] || { echo "FAIL AD: Main · Sub 모두 끝나기 전에 완료"; exit 1; }
+grep -q '\[AD NEXT\] 2' "$F/out" || { echo "FAIL AD: Main 뒤 Sub 자동 선택 표시"; exit 1; }
 echo "selftest OK"

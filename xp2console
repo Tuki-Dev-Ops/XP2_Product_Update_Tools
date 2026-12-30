@@ -5,6 +5,7 @@ HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export PATH="$HERE/lib/shim:$PATH"   # gzip → pigz (멀티코어 압축) — CWC emmc · AD 조각 압축이 빨라짐
 source "$HERE/lib/theme.sh"
 
+REQ_VER=${VER:-}   # 앱이 고른 버전 — 확인 받은 실행에서 다른 버전으로 바뀌면 중단 (dev_menu)
 MCU_VER=${VER:-}   # 앱이 고른 버전 — AP 폴더에 같은 버전이 없어 VER 가 바뀌어도 MCU 는 이 버전 폴더로
 AP_BASE="${AP_BASE:-$HOME/Documents/AP}"          # 그 아래 '<버전> Version' 폴더들
 T32_BIN="${T32_BIN:-$HOME/Documents/T32/bin/pc_linux64}"
@@ -287,7 +288,7 @@ status(){
  # LIGHT=1(IVI 플래시 중): fastboot devices 가 플래시와 USB 를 다툴 수 있어 건너뛰고 IVI 줄은 내보내지 않는다 (직전 상태 유지)
  # adb devices 는 adb 서버에 묻기만 해서 플래시를 건드리지 않는다 — CWC 는 IVI 업데이트 중에도 계속 인식
  for a in $(timeout 2 adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/{print $1}'); do   # IVI·CWC 둘 다 adb — hostname 으로 구분
-  h=$(timeout 2 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r')
+  h=$(timeout 2 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r'); [[ -n $h ]] || continue   # 이름 모르면(부팅 중) IVI 로 보지 않는다
   if [[ $h == *cwc-c* ]]; then cwc_adb=$a; else ivi_adb=$a; fi
  done
  local vd lan; vd=$(vlan_dev); lan=$(obd_lan)
@@ -361,19 +362,29 @@ run_flash(){
   [[ $a =~ ^[Yy]$ ]] || return 130
  fi
  ensure_vlan || { AD_PREFLIGHT_FAILED=1; return 1; }
- local dir=${tool%/*} dev cc t0 rc n=0
+ local dir=${tool%/*} dev cc t0 rc n=0 ip logs done= a c
  while :; do
   dev=$(vlan_dev); cc=$(cc_of "$dev"); t0=$(date +%s)
   cmd "( cd $dir && ./${tool##*/} ssh )"
   ( cd "$dir" && "./${tool##*/}" ssh ); rc=$?
-  # flash_tool 은 실패해도 0 으로 끝날 수 있어 이번 실행 로그(flash_tool.log)의 완료 표시로 판단
-  if [[ -f $dir/flash_tool.log && $(stat -c %Y "$dir/flash_tool.log") -ge $t0 ]]; then
-   grep -q 'All Flashing Complete' "$dir/flash_tool.log" && return 0; (( rc )) || rc=1
+  # flash_tool 은 실패해도 0 으로 끝날 수 있어 이번 실행 로그의 완료 표시로 판단 — 한 번에 한 대상([IP] … All Flashing Complete)
+  mapfile -t logs < <(find "$dir" -maxdepth 1 -name 'flash_tool*.log' -newermt "@$t0" 2>/dev/null)
+  if ((${#logs[@]})) && grep -q 'All Flashing Complete' "${logs[@]}"; then
+   for ip in 10.0.11.0 10.0.12.0; do grep -qE "\[$ip\] +\[Step 5\] All Flashing Complete" "${logs[@]}" && [[ $done != *$ip* ]] && done+=" $ip"; done
+   [[ -z $done || ( $done == *10.0.11.0* && $done == *10.0.12.0* ) ]] && { printf '%s  [+] AD Main · Sub 업데이트 완료%s\n' "$GREEN" "$RESET"; return 0; }   # IP 표시 없는 로그면 그대로 완료
+   if [[ $done == *10.0.11.0* ]]; then ip=2 a='Main 완료 · 이어서 Sub(10.0.12.0)'; else ip=1 a='Sub 완료 · 이어서 Main(10.0.11.0)'; fi
+   printf '%s  [+] AD %s 업데이트가 남았습니다%s\n' "$GREEN" "$a" "$RESET"
+   ask "AD $a 업데이트할까요? [Y/n]" c || return 130
+   [[ $c =~ ^[Nn] ]] && { err "AD ${a%% ·*} — 나머지 대상은 업데이트하지 않았습니다"; return 130; }
+   printf '  [AD NEXT] %s\n' "$ip"   # 앱: flash_tool 'Choice:' 에 이 번호로 자동 응답
+   continue
   fi
+  ((${#logs[@]})) && { (( rc )) || rc=1; }
+  ((${#logs[@]} || rc)) || { [[ -n $done ]] && err "${done# } 만 완료 — 나머지 대상이 남았습니다"; return 130; }   # 로그 없이 0 = 업데이트 안 함 → 완료가 아니라 중단
   (( rc == 0 || rc == 130 )) && return $rc
   [[ -n $cc && $(cc_of "$dev") == "$cc" ]] && return $rc   # OBD 링크가 그대로 → 진짜 실패 (rescue 확인으로)
   retry_ok n || return $rc
-  hold 'AD (OBD 케이블 · VLAN 129 · 10.0.11.0 / 10.0.12.0)' ad_link
+  hold 'AD (OBD 케이블 · VLAN 129 · 10.0.11.0 / 10.0.12.0)' ad_link || return 130
   ensure_vlan || return 1
   printf '%s  [!] flash_tool 을 처음부터 다시 실행합니다 (%d/%d) — 대상과 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
@@ -446,7 +457,7 @@ pcat_qdl(){
   (( $? == 130 )) && return 130
   ivi_edl && [[ $(usb_sig) == "$sig" ]] && { err "qdl 실패: ${d##*/} — 위 로그를 확인하세요."; return 1; }   # EDL 그대로 → 진짜 실패
   retry_ok n || return 1
-  hold 'IVI EDL (05c6:9008)' ivi_edl
+  hold 'IVI EDL (05c6:9008)' ivi_edl || return 130
   printf '%s  [!] %s 를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "${d##*/}" "$n" "$HOLD_MAX" "$RESET"
  done
 }
@@ -458,6 +469,7 @@ run_pcat(){
  local root a dip= f m files=() N i=1 role dir fh
  declare -A R
  heading 'IVI 복구 — PCAT (EDL · qdl)'
+ dev_lock PCAT || return 1   # 시작 정리(organize)가 쓰는 중인 이미지 폴더를 옮기지 않게
  printf '  부팅에 실패해 adb · fastboot 업데이트가 안 될 때 EDL 모드에서 IVI 저장장치를 다시 씁니다.\n'
  m=${PCAT_MODE:-}
  if [[ -z $m ]]; then
@@ -474,7 +486,12 @@ run_pcat(){
   f=$(pick_one 'PCAT 압축 선택' "${a[@]}") || return 130
   printf '  압축 해제  %s  (수 분 걸립니다)\n' "$f"
   cmd "tar -xzf '$f' -C '${f%/*}'"
-  tar -I "$(command -v pigz || echo gzip)" -xf "$f" -C "${f%/*}" || { err 'PCAT 압축 해제에 실패했습니다 (디스크 공간 확인).'; return 1; }
+  # 숨김 폴더에 풀고 끝까지 성공했을 때만 꺼낸다 — 반쯤 풀린 폴더(디스크 부족 · Stop)를 다음 복구에서 그대로 쓰지 않게 (스캔은 숨김 폴더를 건너뜀)
+  local tmp="${f%/*}/.xp2-extract"; mkdir -p "$tmp" || { err "압축 풀 폴더를 만들 수 없습니다: $tmp"; return 1; }
+  tar -I "$(command -v pigz || echo gzip)" -xf "$f" -C "$tmp" || { err "PCAT 압축 해제에 실패했습니다 (디스크 공간 확인) — 반쯤 풀린 파일: $tmp"; return 1; }
+  for x in "$tmp"/* "$tmp"/.[!.]*; do [[ -e $x ]] || continue; [[ -e ${f%/*}/${x##*/} ]] && { err "이미 같은 이름이 있습니다: ${f%/*}/${x##*/}"; return 1; }; mv "$x" "${f%/*}/"; done
+  rmdir "$tmp" 2>/dev/null
+  unset CATALOG; XP2_FRESH=1 cat_get   # 방금 꺼낸 PCAT 를 찾도록
   mapfile -t a < <(pcat_roots)
   ((${#a[@]})) || { err '압축 안에서 PCAT(prog_firehose_ddr.elf)를 찾지 못했습니다.'; return 1; }
   root=$(pick_one 'PCAT 선택' "${a[@]}") || return 130
@@ -619,9 +636,14 @@ HOLD_MAX=${HOLD_MAX:-3}   # 같은 단계 자동 재시작 최대 횟수 (연결
 usb_sig(){ cat /sys/bus/usb/devices/*/{idVendor,devnum} 2>/dev/null | md5sum; }   # USB 장치가 빠지거나 다시 붙으면 바뀐다
 # hold <설명> <확인 명령...>: 연결이 돌아올 때까지 대기 (시간 제한 없음 — 앱의 Stop · Ctrl+C 로 중단)
 hold(){
- local what=$1 t=0; shift
- printf '%s  [!] HOLD — 연결 끊김: %s · 다시 연결되면 이 단계부터 자동으로 다시 시작합니다%s\n' "$AMBER" "$what" "$RESET"
- until "$@" >/dev/null 2>&1; do sleep 2; t=$((t+2)); ((t % 30)) || printf '  [HOLD] 연결 대기 %d초 — %s\n' "$t" "$what"; done
+ local what=$1 t=0 stop=; shift
+ printf '%s  [!] HOLD — 연결 끊김: %s · 다시 연결되면 이 단계부터 자동으로 다시 시작합니다 (Ctrl+C 중단)%s\n' "$AMBER" "$what" "$RESET"
+ trap 'stop=1' INT
+ until "$@" >/dev/null 2>&1; do
+  sleep 2; [[ -n $stop ]] && { trap 'echo' INT; err "중단했습니다 — $what"; return 130; }
+  t=$((t+2)); ((t % 30)) || printf '  [HOLD] 연결 대기 %d초 — %s\n' "$t" "$what"
+ done
+ trap 'echo' INT
  printf '%s  [+] 다시 연결됨 — %s%s\n' "$GREEN" "$what" "$RESET"; sleep 3   # 연결 직후 안정화
 }
 # retry_ok <시도 횟수 변수명>: 한도 안이면 1 증가 후 성공
@@ -630,7 +652,7 @@ retry_ok(){ local -n _n=$1; (( _n < HOLD_MAX )) || { err "연결이 ${HOLD_MAX}�
 adb_pick(){
  local a h ids=()
  for a in $(timeout 3 adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && $1 !~ /:/{print $1}'); do
-  h=$(timeout 3 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r')
+  h=$(timeout 3 adb -s "$a" shell hostname 2>/dev/null | tr -d '\r'); [[ -n $h ]] || continue   # 부팅 중 CWC 를 IVI 로 잘못 골라 reboot bootloader 를 보내지 않게
   if [[ $1 == CWC ]]; then [[ $h == *cwc-c* ]] && ids+=("$a"); else [[ $h == *cwc-c* ]] || ids+=("$a"); fi
  done
  ((${#ids[@]} == 1)) && export ANDROID_SERIAL=${ids[0]}
@@ -685,19 +707,22 @@ run_ivi(){
  mapfile -t fb < <(fastboot devices | awk '{print $1}')
  if ((${#fb[@]} == 1)); then export ANDROID_SERIAL=${fb[0]}
  elif [[ ! " ${fb[*]} " == *" ${ANDROID_SERIAL:-none} "* ]]; then err "fastboot 장치가 ${#fb[@]}개입니다 — IVI만 연결하세요."; return 1; fi
- local n=0 sig
+ local n=0 sig rc fbf; fbf=$(mktemp)
  while :; do
   stp 4/4 "ff_all.sh ($ANDROID_SERIAL)"
   # fastboot flash 줄 수 (GPT 루프 partition:$i 는 LUN 0..7 중 3 제외 7회) → 단계 진행바
   printf '  [TOTAL] %s\n' "$(( $(grep -cE '^\s*fastboot flash ' "$IVI_SCRIPT") + $(grep -q 'partition:\$i' "$IVI_SCRIPT" && echo 6 || echo 0) ))"
   cmd "( cd ${IVI_SCRIPT%/*} && bash ./${IVI_SCRIPT##*/} )"
-  sig=$(usb_sig)
+  sig=$(usb_sig); : >"$fbf"
   # -x: ff_all.sh 안의 fastboot 명령을 +[CMD] 줄로 (비밀번호를 다루지 않는 스크립트라 그대로 남겨도 안전)
-  ( cd "${IVI_SCRIPT%/*}" && PS4='+[CMD] ' bash -x "./${IVI_SCRIPT##*/}" ) && break
-  (( $? == 130 )) && return 130   # Stop · Ctrl+C 는 끊김이 아님
+  # fastboot 감싸기: ff_all.sh 는 대부분의 flash 실패를 확인하지 않아 실패해도 끝까지 가서 성공으로 끝난다 → 실패한 파티션을 기록
+  ( cd "${IVI_SCRIPT%/*}" && export XP2_FB_FAIL=$fbf && export -f fastboot && PS4='+[CMD] ' bash -x "./${IVI_SCRIPT##*/}" ); rc=$?
+  if ((rc == 0)) && [[ -s $fbf ]]; then err "fastboot flash 실패: $(tr '\n' ' ' <"$fbf")— IVI 를 다시 업데이트하세요."; return 1; fi
+  ((rc == 0)) && break
+  ((rc == 130)) && return 130   # Stop · Ctrl+C 는 끊김이 아님
   fb_any && [[ $(usb_sig) == "$sig" ]] && { err 'ff_all.sh 실행 중 오류가 났습니다. 로그를 확인하세요.'; return 1; }   # 연결 그대로 → 진짜 실패
   retry_ok n || return 1
-  hold 'IVI USB (fastboot · adb)' ivi_back
+  hold 'IVI USB (fastboot · adb)' ivi_back || return 130
   if ! fb_any; then cmd adb reboot bootloader; adb reboot bootloader >/dev/null 2>&1; wait_dev 'IVI fastboot 장치' 90 fb_any || return 1; fi
   printf '%s  [!] ff_all.sh 를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
@@ -705,12 +730,41 @@ run_ivi(){
 }
 
 ivi_back(){ fb_any || adb_pick IVI; }
+# fastboot: ff_all.sh 안에서 부르는 fastboot — 결과는 그대로, flash 실패만 $XP2_FB_FAIL 에 (xtrace 는 감싼 줄을 숨김)
+fastboot(){ { local x=$-; set +x; } 2>/dev/null; command fastboot "$@"; local r=$?
+ ((r)) && [[ -n ${XP2_FB_FAIL:-} && $1 == flash && $2 != *audio* ]] && printf '%s\n' "$2" >>"$XP2_FB_FAIL"
+ [[ $x == *x* ]] && trap 'trap - RETURN; set -x' RETURN   # 돌아간 뒤 xtrace 복구 — 감싼 줄(return 등)이 [CMD] 로 보이지 않게
+ return $r; }
 cwc_back(){ qdl_port || adb_pick CWC; }
 # qdl_settle: EDL 포트가 6초 동안 그대로일 때까지 — 성공한 nand 는 EDL 후 6~11초에 시작했고, 5초 · 22초 · 41초는 Sahara 실패
 edl_settle(){ local s i; for i in 1 2 3 4 5 6 7 8 9 10; do "$@" >/dev/null && s=$(usb_sig) && sleep 6 && "$@" >/dev/null && [[ $(usb_sig) == "$s" ]] && return 0; sleep 1; done; return 1; }
 qdl_settle(){ edl_settle qdl_port; }
 # nand_ok <로그>: fh_loader 가 끝까지 성공 — 스크립트 종료 코드는 마지막 --reset 것이라 믿을 수 없다
-nand_ok(){ grep -q 'All Finished Successfully' "$1" && ! grep -qE 'Sahara protocol error|\{ERROR' "$1"; }
+nand_ok(){ local want; want=$(grep -c '^[^#]*fh_loader' "${2:-/dev/null}" 2>/dev/null); ((want)) || want=1   # 정상 로그: fh_loader 5개 = 성공 5줄
+ (( $(grep -c 'All Finished Successfully' "$1") >= want )) && ! grep -qE 'Sahara protocol error|\{ERROR' "$1"; }
+# cwc_after_nand: nand 뒤 재부팅한 CWC 의 adb 대기 — offline 연결 · 옛 연결을 붙잡은 adb 서버는 스스로 풀고,
+# USB 가 아예 안 잡히면(lsusb 에도 없음) 30초마다 원인과 할 일을 알려 준다. 5분이 지나면 다시 확인 / 중단
+cwc_after_nand(){
+ local t0=$SECONDS k=0 e l
+ printf '%s  [대기] 연결 대기 — CWC 재부팅 후 adb 장치 (최대 300초)%s\n' "$AMBER" "$RESET"
+ while (( (e = SECONDS - t0) < 300 )); do
+  adb_pick CWC && { printf '%s  [+] 연결됨 — CWC 재부팅 후 adb 장치%s\n' "$GREEN" "$RESET"; return 0; }
+  if (( e / 30 > k )); then
+   k=$((e / 30))
+   timeout 3 adb reconnect offline >/dev/null 2>&1
+   ((k % 3)) || { cmd 'adb kill-server && adb start-server'; adb kill-server >/dev/null 2>&1; timeout 10 adb start-server >/dev/null 2>&1; }
+   l=$(journalctl -k -b -q --no-pager -o short -g 'usb [0-9.-]+: (new .*USB device|USB disconnect)' 2>/dev/null | tail -1 | sed -E 's/^\S+ +\S+ +(\S+) \S+ kernel: /\1 /')
+   if qdl_port >/dev/null; then printf '  [HOLD] %d초 — CWC 가 아직 EDL 모드 · 재부팅이 안 됨 → IG OFF → ON\n' "$e"
+   elif timeout 3 adb devices 2>/dev/null | grep -qE $'\t(unauthorized|offline)'; then printf '  [HOLD] %d초 — adb 장치가 unauthorized/offline · 부팅 완료 대기\n' "$e"
+   elif probe 10.0.0.61; then printf '  [HOLD] %d초 — CWC 는 부팅됨(SSH 응답) · USB 가 안 잡힘 → CWC USB 케이블을 뽑았다 PC 에 직접 다시 꽂으세요\n' "$e"
+   else printf '  [HOLD] %d초 — USB 장치 없음 (lsusb · adb 에 안 보임) · 부팅 중이거나 케이블 문제 → 계속 안 되면 USB 를 다시 꽂으세요\n' "$e"; fi
+   [[ -n $l ]] && printf '  [HOLD] 마지막 USB 신호  %s\n' "$l"
+  fi
+  sleep 2
+ done
+ err '5분이 지나도 CWC adb 가 잡히지 않습니다 — USB 케이블을 뽑았다 다시 꽂은 뒤 다시 확인을 고르세요 (nand 는 끝났으니 emmc 부터 이어서 합니다)'
+ wait_dev 'CWC 재부팅 후 adb 장치' 60 adb_pick CWC
+}
 # CWC (가이드: flash_image-mini 폴더) — adb → EDL(QDL) → sudo nand(/dev/ttyUSB) → 재부팅 2~3분 → ./flash_full_image.sh adb(emmc)
 run_cwc(){
  local mini=${CWC_TOOL%/*} nand port a m
@@ -767,7 +821,7 @@ run_cwc(){
   # </dev/null: 실패한 fh_loader 가 'Press any key to exit' 에서 멈추지 않게
   ( cd "${nand%/*}" && sudo -n ./flash_nand_only_linux.sh "$port" </dev/null ) 2>&1 | tee "$f"; rc=${PIPESTATUS[0]}
   ((rc == 130)) && { rm -f "$f"; return 130; }
-  nand_ok "$f" && break
+  nand_ok "$f" "$nand" && break
   if grep -q 'Sahara protocol error' "$f"; then   # 프로그래머 업로드 전 단계 — nand 는 안 건드렸고, QSaharaServer 가 리셋해 EDL 이 다시 잡힌다
    printf '%s  [!] Sahara 연결 실패 (nand 기록 전) — EDL 이 다시 잡히면 자동으로 재시도합니다.%s\n' "$AMBER" "$RESET"
   elif qdl_port >/dev/null && [[ $(usb_sig) == "$sig" ]]; then   # EDL 포트 그대로 → 진짜 실패
@@ -775,7 +829,7 @@ run_cwc(){
   fi
   retry_ok n || { err 'nand 재시도가 모두 실패했습니다 — CWC 전원을 껐다 켠 뒤(IG OFF → ON) 다시 시작하세요.'; rm -f "$f"; return 1; }
   sleep 3   # 리셋 후 USB 재열거
-  hold 'CWC USB (EDL · adb)' cwc_back
+  hold 'CWC USB (EDL · adb)' cwc_back || return 130
   if ! qdl_port >/dev/null; then   # 일반 부팅으로 돌아왔으면 EDL 로 다시 전환
    cmd adb shell reboot -f edl; adb shell reboot -f edl >/dev/null 2>&1
    wait_dev 'CWC QDL 포트 (05c6:9008 /dev/ttyUSB)' 60 qdl_port || { rm -f "$f"; return 1; }
@@ -784,7 +838,7 @@ run_cwc(){
  done
  rm -f "$f"
  stp 5/6 '재부팅 대기 (2~3분)'
- wait_dev 'CWC 재부팅 후 adb 장치' 300 adb_pick CWC || return 1
+ cwc_after_nand || return 1
  stp 6/6 'emmc 업데이트 (flash_full_image.sh adb)'
  printf "  'Does the disk layout look correct?' — 앱에서는 자동으로 y(기본값), 터미널에서는 Enter\n"
  n=0
@@ -795,7 +849,7 @@ run_cwc(){
   (( $? == 130 )) && return 130
   adb_pick CWC && [[ $(usb_sig) == "$sig" ]] && { err 'emmc 업데이트에 실패했습니다.'; return 1; }   # adb 그대로 → 진짜 실패
   retry_ok n || return 1
-  hold 'CWC USB (adb)' adb_pick CWC
+  hold 'CWC USB (adb)' adb_pick CWC || return 130
   printf '%s  [!] emmc 업데이트를 다시 실행합니다 (%d/%d)%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
  printf '%s  [+] CWC 업데이트 완료%s\n' "$GREEN" "$RESET"
@@ -821,7 +875,7 @@ cwc_ssh(){
   (( $? == 130 )) && return 130
   probe 10.0.0.61 && { err 'emmc 업데이트(SSH)에 실패했습니다.'; return 1; }   # SSH 그대로 → 진짜 실패
   retry_ok n || return 1
-  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61
+  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61 || return 130
   printf '%s  [!] emmc 업데이트(SSH)를 다시 실행합니다 (%d/%d) — 재부팅 전 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
  printf '%s  [+] CWC 업데이트 완료 (SSH · emmc)%s\n' "$GREEN" "$RESET"
@@ -856,7 +910,7 @@ cwc_ft(){
   fi
   probe 10.0.0.61 && { err "CWC 업데이트(flash_tool)에 실패했습니다 — 로그: $log"; return 1; }   # SSH 그대로 → 진짜 실패
   retry_ok n || return 1
-  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61
+  hold 'CWC SSH 10.0.0.61 (OBD 케이블)' probe 10.0.0.61 || return 130
   printf '%s  [!] flash_tool 을 다시 실행합니다 (%d/%d) — 비밀번호를 다시 입력하세요.%s\n' "$AMBER" "$n" "$HOLD_MAX" "$RESET"
  done
 }
@@ -928,7 +982,10 @@ dev_menu(){
  # 최신 버전에 이 장비가 없으면 장비가 있는 가장 최신 버전으로
  [[ -n $(dev_get "$dev") ]] || { f=$(dev_find "$dev" | tail -1); [[ -n $f ]] && dev_use "$dev" "$f"; }
  # GUI 에서 버전 선택 · Start 확인을 이미 했으면 메뉴 없이 바로 시작
- [[ ${XP2_UPDATE_CONFIRMED:-} == 1 ]] && { dev_start "$dev"; return; }
+ if [[ ${XP2_UPDATE_CONFIRMED:-} == 1 ]]; then   # 확인 받은 버전이 없으면 다른 버전으로 넘어가지 않는다 (파일 이동 · USB 분리)
+  [[ -n $(dev_get "$dev") && ( -z $REQ_VER || $VER == "$REQ_VER" ) ]] || { err "선택한 v${REQ_VER:-?} 의 $dev 업데이트 파일을 찾지 못했습니다 — 다른 버전으로 바꾸지 않고 중단합니다"; return 1; }
+  dev_start "$dev"; return
+ fi
  while :; do
   screen "$dev" "v$VER"
   item 1 'Start'; item 2 'Version Change'; item 3 'Exit'

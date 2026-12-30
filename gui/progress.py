@@ -159,6 +159,10 @@ AUTO = [
 def auto_answer(lines, prompt=""):
     """(보낼 키, 기록 문구) | None"""
     q = question(lines, prompt) + " " + clean(prompt)
+    if re.search(r"Choice:\s*$", clean(prompt)):  # AD flash_tool: 앞 대상이 끝나면 CLI 가 [AD NEXT] N 으로 남은 대상을 알려 준다
+        n = next((m.group(1) for l in reversed(lines[-30:]) if (m := re.search(r"\[AD NEXT\] ([12])", clean(l)))), None)
+        if n:
+            return n, f"AD 다음 대상 → {n} ({'Main' if n == '1' else 'Sub'})"
     return next(((key, why) for rx, key, why in AUTO if rx.search(q)), None)
 
 

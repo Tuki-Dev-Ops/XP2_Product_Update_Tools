@@ -42,9 +42,7 @@ VER_FILE = os.path.join(os.path.dirname(LOG_DIR), "installed.json")  # 장비별
 
 # 장비: (키, 명령, 실행 버튼 문구)
 # MCU 는 T32 대상별 한 줄: (키, 화면 이름, xp2console mcu 인자). CWC MCU 는 AP 의 CWC 와 다른 장비 — 키를 따로 둔다
-MCU_TARGETS = [("XVC", "XVC", "XVC:ivt"), ("RH K", "RH | K", "RH:gcs"), ("RH N", "RH | N", "RH:ivt"),
-               ("RR K", "RR | K", "RR:gcs"), ("RR N", "RR | N", "RR:ivt"), ("LH K", "LH | K", "LH:gcs"),
-               ("LH N", "LH | N", "LH:ivt"), ("MCU CWC", "CWC MCU", "CWC:cwc")]
+MCU_TARGETS = [("XVC", "XVC", "XVC:ivt"), ("MCU CWC", "CWC MCU", "CWC:cwc")]  # GCS RH · RR · LH 업데이트는 뺐다 (대시보드 버전 표시는 그대로)
 DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash")] + [(k, f"mcu {a}", "run") for k, _, a in MCU_TARGETS]
 DEVICE_KEYS = {"AD", "IVI", "CWC", "MCU"}  # status-kv 키
 DEVICE_NAMES = {k: n for k, n, _ in MCU_TARGETS}
@@ -69,8 +67,8 @@ MENU = [
 # 디자인 — 해커 터미널 톤: 순흑 배경 · 인광(phosphor) 녹색 글자 · 스캔라인 · 강조색 글로우 · 1px 선
 T = {
     "bg": "#000000", "surface": "#1C1C1E", "raised": "#2C2C2E", "line": "#26262A", "border": "#3A3A3C",
-    "fg": "#F5F5F7", "fg2": "#D1D1D6", "mutedfg": "#8E8E93", "faint": "#48484A",
-    "green": "#FFFFFF", "red": "#FF453A", "amber": "#AEAEB2", "cyan": "#E5E5EA",  # 이름은 역할(정상·실패·대기·진행), 색은 흑백 계열
+    "fg": "#F5F5F7", "fg2": "#D1D1D6", "mutedfg": "#8E8E93", "faint": "#6E6E73",
+    "green": "#FFFFFF", "red": "#FF453A", "amber": "#FFB020", "cyan": "#E5E5EA",  # 이름은 역할(정상·실패·대기·진행), 색은 흑백 계열
 }
 CSS = """
 * { font-family: "Ubuntu Sans", "Noto Sans CJK KR", sans-serif; border-radius: 0; }
@@ -83,7 +81,7 @@ CSS = """
          border-radius: 8px; padding: 2px 10px; min-height: 26px; font-size: 12px; font-weight: 600; }
 .ddbtn:hover { background: #3A3A3C; border-color: alpha(white, 0.14); }
 .ddbtn:checked { border-color: alpha(white, 0.24); }
-.ddbtn:disabled, .ddbtn:disabled label { background: @surface; color: @mutedfg; }
+.ddbtn:disabled, .ddbtn:disabled label { background: @surface; color: @fg2; opacity: 1; }  /* 작업 중 잠긴 버전도 읽혀야 한다 */
 popover.ddpop { background: @surface; border: 1px solid alpha(white, 0.10); border-radius: 12px; padding: 6px;
                 box-shadow: 0 14px 36px alpha(black, 0.65); }
 .dditem { background: transparent; background-image: none; border: none; box-shadow: none; border-radius: 6px;
@@ -113,9 +111,9 @@ headerbar button:hover { background: @raised; }
        border-left: 2px solid transparent; box-shadow: none; color: @fg2; transition: background-color 120ms ease-out; }
 .row:hover { background: @raised; border-left-color: @green; color: @green; }
 .row:active { background: @line; }
-.blocked { opacity: 0.45; }
+.blocked { opacity: 1; }
 .key { font-weight: 700; color: @fg; }
-button:disabled { opacity: 0.35; }
+button:disabled { opacity: 0.6; }
 button:focus { outline-color: @green; outline-style: solid; outline-width: 1px; outline-offset: -2px; }
 
 .dot { min-width: 6px; min-height: 6px; background: @faint; }
@@ -129,7 +127,7 @@ notebook header { background: @bg; border-bottom: 1px solid @line; }
 notebook tab { padding: 4px 14px; color: @mutedfg; min-height: 26px; border-right: 1px solid @line; transition: color 120ms ease-out; }
 notebook tab:hover { color: @fg2; }
 notebook tab:checked { color: @green; background: @bg; box-shadow: inset 0 -2px @green; }
-.tabclose { padding: 0 3px; min-width: 16px; min-height: 16px; border: none; background: transparent; background-image: none;
+.tabclose { padding: 0 3px; min-width: 24px; min-height: 24px; border: none; background: transparent; background-image: none;
             box-shadow: none; color: @faint; font-size: 11px; }
 .tabclose:hover { color: @red; }
 
@@ -226,7 +224,7 @@ CSS += """
 .act { border-radius: 8px; }
 .pill { background: @fg; color: #000000; border: none; border-radius: 999px; font-weight: 600; min-width: 72px; }
 .pill:hover { background: #FFFFFF; color: #000000; box-shadow: 0 0 0 4px alpha(white, 0.12); }
-.pill.blocked { background: @raised; color: @mutedfg; }
+.pill.blocked { background: transparent; color: @mutedfg; border: 1px dashed @border; }
 .badge { color: @mutedfg; font-weight: 500; font-size: 12px; }
 .badge.ok { color: #FFFFFF; } .badge.warn { color: @amber; } .badge.bad { color: @red; }
 .liverow { border-left: none; border-radius: 10px; padding-left: 10px; padding-right: 10px; }
@@ -249,7 +247,7 @@ PALETTE = ["#0A0A0A", "#FF4D4D", "#39FF6A", "#FFB020", "#4FC3F7", "#C792EA", "#2
            "#2C6236", "#FF7070", "#7CFF9C", "#FFCB5C", "#81D4FA", "#DDB3FF", "#6FF5E8", "#B8F5C4"]
 TAG = {"ok": "[ OK ]", "fail": "[FAIL]", "warn": "[WARN]", "wait": "[WAIT]", "info": "[ ·· ]"}
 SPIN = "|/-\\"
-CHIP = {"run": "RUNNING", "ok": "DONE", "fail": "FAILED", "wait": "WAITING INPUT", "stop": "CANCELLED"}
+CHIP = {"run": "진행 중", "ok": "완료", "fail": "실패", "wait": "입력 대기", "stop": "중단됨"}
 STATES = ("ok", "warn", "bad", "off", "info")
 
 
@@ -310,10 +308,13 @@ def catalog(fresh=False, reload=False):
     if fresh or reload or _CATALOG is None:
         env = dict(os.environ, XP2_FRESH="1") if fresh else None
         try:
-            out = subprocess.run([CLI, "catalog"], capture_output=True, text=True, timeout=60, env=env).stdout
+            res = subprocess.run([CLI, "catalog"], capture_output=True, text=True, errors="replace", timeout=60, env=env)
         except (OSError, subprocess.SubprocessError):
-            out = ""
-        _CATALOG = [tuple(line.split("\t")) for line in out.splitlines() if line.count("\t") == 2]
+            res = None
+        if res is not None and res.returncode == 0:
+            _CATALOG = [tuple(line.split("\t")) for line in res.stdout.splitlines() if line.count("\t") == 2]
+        elif _CATALOG is None:
+            _CATALOG = []  # 스캔 실패 · 시간 초과 — 이전 목록이 있으면 그대로 둔다
     return _CATALOG
 
 
@@ -524,6 +525,7 @@ class Step:
         self.set(state)
 
     def set(self, state, detail=None):
+        was_run = getattr(self, "state", None) == "run"
         self.state = state
         restyle(self.tag, state, ("run",) + tuple(TAG))
         restyle(self.box, "run" if state == "run" else None, ("run",))
@@ -531,7 +533,8 @@ class Step:
             self.bar.pulse_mode()
             self.bar.show()
             self.spin()
-            GLib.timeout_add(120, self.spin)
+            if not was_run:
+                GLib.timeout_add(120, self.spin)
         else:
             self.tag.set_text(TAG[state])
             self.bar.hide()
@@ -843,6 +846,13 @@ class Job(Gtk.Box):
         self.app.sync_job(self)
 
     def poll(self):
+        try:
+            return self._poll()
+        except Exception as error:  # noqa: BLE001 — 한 줄 처리 오류로 작업 화면 전체가 멈추지 않게
+            GLib.warning("job poll failed: %r" % (error,))
+            return self.running and not self.closed
+
+    def _poll(self):
         """로그 파일의 새 출력 → 단계 갱신. 줄바꿈 없이 멈춘 출력은 입력 대기로 본다."""
         if self.app.closing or self.closed:
             return False
@@ -1034,7 +1044,7 @@ class Job(Gtk.Box):
         self.running = False
         self.finish_cur("fail")
         self.add_step("spawn failed", "fail", unit=False).set("fail", err.message if err else "")
-        self.set_chip("fail", "FAILED · SPAWN")
+        self.set_chip("fail", f"{CHIP['fail']} · 실행 못 함")
         self.tick()
         self.app.refresh_status(force=True)
 
@@ -1099,7 +1109,7 @@ class Job(Gtk.Box):
         else:
             self.finish_cur("fail")
             self.add_step(f"exit {rc}", "fail", unit=False)
-            self.set_chip("fail", f"FAILED · EXIT {rc}")
+            self.set_chip("fail", f"{CHIP['fail']} · 종료 코드 {rc}")
             f = min(self.units / self.total, 1.0) if self.total and not self.stage else self.gauge.target
             self.gauge.set_target(f)
             self.pct.set_text(f"{int(f * 100)}%")
@@ -1257,9 +1267,9 @@ class App(Gtk.Window):
                 self.dock_rows[job] = self.dock_row(job)
             state, pct, gauge, step, times = self.dock_rows[job][1]
             text = job.chip.get_text()
-            st = ("ok" if text == CHIP["ok"] else "fail" if text.startswith("FAILED") else "wait" if text == CHIP["wait"]
+            st = ("ok" if text == CHIP["ok"] else "fail" if text.startswith(CHIP["fail"]) else "wait" if text == CHIP["wait"]
                   else "stop" if text == CHIP["stop"] else "run")
-            state.set_text({"ok": "DONE", "fail": "FAIL", "wait": "입력 대기", "stop": "STOP", "run": "RUN"}[st])
+            state.set_text(CHIP[st])
             restyle(state, {"stop": "info"}.get(st, st), ("run", "ok", "fail", "wait", "info"))
             f = None if job.gauge.pulsing else job.gauge.target
             if f is None:
@@ -1388,7 +1398,7 @@ class App(Gtk.Window):
             go = css(Gtk.Button(label=go_text, valign=Gtk.Align.CENTER), "act", "pill")  # 고른 TARGET VER 로 바로 시작 (확인 창 한 번)
             go.connect("clicked", lambda _b, c=cmd, k=key: self.open_job(k, c))
             self.buttons.setdefault(STATUS_OF.get(key, key), []).append(go)
-            status = css(Gtk.Label(label="IDLE", xalign=0), "state", "info")
+            status = css(Gtk.Label(label="대기", xalign=0), "state", "info")
             gauge = Gauge("thin", "run")
             gauge.set_size_request(120, -1)
             pct = label("—", "livepct", xalign=1)
@@ -1459,6 +1469,7 @@ class App(Gtk.Window):
         except GLib.Error:
             self.car_busy = False
             return False
+        self.car_proc = proc
         proc.communicate_utf8_async(None, None, self.on_car)
         return False
 
@@ -1486,7 +1497,8 @@ class App(Gtk.Window):
         elif rows:
             self.car_meta.set_text(f"차량 응답 없음 · {time.strftime('%H:%M:%S')}")
         else:
-            self.car_meta.set_text("차량 연결 안 됨" if self.dev_state.get("NET", ("",))[0] != "ok" else "버전 읽기 실패")
+            self.car_meta.set_text("차량 연결 안 됨 — OBD 랜 케이블을 꽂으면 자동으로 버전을 읽습니다" if self.dev_state.get("NET", ("",))[0] != "ok"
+                                   else "버전 읽기 실패 — 왼쪽 Version Check 로 다시 읽기")
         for key, _, _ in DEVICES:
             job = self.live_jobs.get(key)
             if not (job and job.running):
@@ -1620,7 +1632,9 @@ class App(Gtk.Window):
         buf.insert_with_tags_by_name(buf.get_end_iter(), f"{msg}\n", "info")
         while buf.get_line_count() > 500:  # 오래된 줄은 버린다
             buf.delete(buf.get_start_iter(), buf.get_iter_at_line(1))
-        if self.term_view.get_realized():  # 화면에 그려지기 전엔 스크롤하지 않는다 (GTK 경고)
+        adj = self.term_view.get_vadjustment()
+        bottom = adj is None or adj.get_value() >= adj.get_upper() - adj.get_page_size() - 40
+        if self.term_view.get_realized() and bottom:  # 위로 올려 읽는 중이면 끌어내리지 않는다
             self.term_view.scroll_mark_onscreen(self.term_end)
 
     # ── 장비 인식 (xp2console status-kv) ───────────────────────
@@ -1649,7 +1663,7 @@ class App(Gtk.Window):
         etal.set_text(job.eta_text())
         self.live_ver(job.name, job)
         text = job.chip.get_text()
-        state = ("ok" if text == CHIP["ok"] else "fail" if text.startswith("FAILED")
+        state = ("ok" if text == CHIP["ok"] else "fail" if text.startswith(CHIP["fail"])
                  else "wait" if text == CHIP["wait"] else "stop" if text == CHIP["stop"] else "run")
         status.set_text(text)
         restyle(status, state, ("run", "ok", "fail", "wait", "stop", "info"))
@@ -1663,6 +1677,8 @@ class App(Gtk.Window):
             current.set_text(now)
         else:
             current.set_text(f"LAST {time.strftime('%H:%M', time.localtime(job.ended or time.time()))} · {now}")
+        current.set_tooltip_text(current.get_text())  # 잘린 실패 이유를 마우스로 끝까지
+        restyle(current, "fail" if state == "fail" else None, ("fail",))
         if job.name in self.live_rows:
             restyle(self.live_rows[job.name], "liverun" if job.running else "livelast", ("liverun", "livelast"))
         command.set_text(job.last_input)
@@ -1673,11 +1689,29 @@ class App(Gtk.Window):
             self.version_options[device] = package_versions(STATUS_OF.get(device, device), refresh)
         return self.version_options[device]
 
-    def rescan(self, *_):
+    def rescan(self, button=None):
         # USB · 새로 복사한 패키지까지 PC 를 다시 뒤진다 — 오래 걸릴 수 있어 뒤에서 (화면 멈춤 방지)
-        threading.Thread(target=lambda: (catalog(fresh=True), GLib.idle_add(self.rescanned)), daemon=True).start()
+        if getattr(self, "rescanning", False):
+            return
+        self.rescanning = True
+        self.rescan_btn = button or getattr(self, "rescan_btn", None)
+        if self.rescan_btn:
+            self.rescan_btn.set_sensitive(False)
+            self.rescan_btn.set_label("scanning…")
+        self.term_log("info", "Scan", "RESCAN", "PC 전체에서 업데이트 파일 다시 찾는 중")
+
+        def work():
+            try:
+                catalog(fresh=True)
+            finally:
+                GLib.idle_add(self.rescanned)
+        threading.Thread(target=work, daemon=True).start()
 
     def rescanned(self):
+        self.rescanning = False
+        if getattr(self, "rescan_btn", None):
+            self.rescan_btn.set_sensitive(True)
+            self.rescan_btn.set_label("rescan")
         self.version_options.clear()
         self.refresh_status(force=True)
         if self.dev_state.get("NET", ("",))[0] == "ok":
@@ -1846,17 +1880,32 @@ class App(Gtk.Window):
             return
         target_version = self.target_versions.get(title) if title in self.target_versions else None
         if title in self.target_versions:
-            versions = self.get_versions(title, refresh=True)
+            catalog(reload=True)
+            self.version_options.pop(title, None)
+            versions = self.get_versions(title)
             if target_version not in versions:
                 self.alert("업데이트 버전 확인", f"{device_name(title)}의 대상 버전이 없거나 해당 버전 패키지를 찾을 수 없습니다.\n버전을 다시 선택한 뒤 시작하세요.")
                 return
         # 같은 장비 · 도구는 하나만: 새로 시작하면 진행 중이던 것은 종료 (장비는 아래 확인 창에 함께 표시)
         existing = next((job for job in self.jobs() if job.name == title and job.running), None)
+        if existing and title not in self.target_versions:  # 도구(Ping · Restore · Nav …)는 실행 중인 탭을 보여 준다 — 확인 없이 끄지 않는다
+            self.nb.set_current_page(self.nb.page_num(existing))
+            return
+        clash = next((job for job in self.jobs() if job.running and job.name != title and (
+            (title in DEVICE_NAMES and job.name in DEVICE_NAMES)  # Lauterbach 디버거 하나 · CLI 잠금(MCU)도 하나 — 새로 시작하면 쓰던 것을 죽인다
+            or {title, job.name} == {"IVI", "IVI Restore"})), None)  # 같은 IVI 보드
+        if clash:
+            self.alert(f"{device_name(title)} 시작 불가", f"{device_name(clash.name)} 작업이 실행 중입니다.\n같은 장비를 동시에 쓸 수 없어 끝난 뒤 시작하세요.")
+            self.nb.set_current_page(self.nb.page_num(clash))
+            return
         # 다른 장비는 동시에 실행: adb 는 장비마다 ANDROID_SERIAL(hostname 으로 고름) · Nav 는 -s 로 구분, 잠금도 장비별
         if title in self.target_versions and not self.confirm_update(title, target_version, replacing=bool(existing)):
             return
         if existing:
             self.close_job(existing, force=True)
+        if title in self.target_versions and self.car_busy and getattr(self, "car_proc", None):
+            self.car_proc.force_exit()  # 차량 버전 읽기(진단)가 업데이트와 겹치지 않게 — 끝난 뒤 다시 읽는다
+            self.car_due = True
         try:
             job = Job(self, title, cmd, self.total_for(cmd), target_version)
         except (OSError, ValueError, GLib.Error) as error:
@@ -1878,7 +1927,9 @@ class App(Gtk.Window):
 
     def confirm(self, title, msg):
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
-                              buttons=Gtk.ButtonsType.OK_CANCEL, text=title)
+                              buttons=Gtk.ButtonsType.NONE, text=title)
+        d.add_buttons("계속 진행", Gtk.ResponseType.CANCEL, "종료하고 닫기", Gtk.ResponseType.OK)  # 무엇이 일어나는지 버튼에
+        d.set_default_response(Gtk.ResponseType.CANCEL)
         d.format_secondary_text(msg)
         ok = d.run() == Gtk.ResponseType.OK
         d.destroy()
@@ -1938,7 +1989,7 @@ class App(Gtk.Window):
             if self.live_views.get(job.name):
                 status, _, _, current, _, _ = self.live_views[job.name]
                 status_text = status.get_text()
-                if status_text != CHIP["ok"] and not status_text.startswith("FAILED"):
+                if status_text != CHIP["ok"] and not status_text.startswith(CHIP["fail"]):
                     status.set_text(CHIP["stop"])
                     restyle(status, "stop", ("run", "ok", "fail", "wait", "stop", "info"))
                     current.set_text("작업 탭 닫힘 — 프로세스 종료 요청")

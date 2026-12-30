@@ -50,13 +50,19 @@ sudo -v || die 'sudo 인증에 실패했습니다.'
 
 if [[ -n ${Y:-} ]]; then
   BK=/etc/netplan-backup-$(date +%Y%m%d_%H%M%S); sudo cp -a /etc/netplan "$BK"; echo "  백업: $BK"
+  # 여기부터 어디서 실패해도(set -e 포함) 백업으로 되돌리고 다시 적용 — 네트워크 설정을 반쯤 바뀐 채로 두지 않는다
+  rollback(){ printf '%s  ✖ 실패 — 백업으로 되돌립니다 (%s)%s\n' "$R" "$BK" "$Z"
+    [[ -e $BK/99-vlan129.yaml ]] || sudo rm -f /etc/netplan/99-vlan129.yaml
+    sudo cp -a "$BK"/. /etc/netplan/ && sudo netplan apply; }
+  trap rollback EXIT
   for f in /etc/netplan/99-vlan.yaml /etc/netplan/*vlan129*.yaml; do                      # 구 · 다른 도구가 만든 같은 VLAN 설정과 충돌 방지 (백업에 남음)
     [[ -e $f && $f != /etc/netplan/99-vlan129.yaml ]] && { echo "  정리: $f"; sudo rm -f "$f"; }
   done
   printf '%s\n' "$Y" | sudo tee /etc/netplan/99-vlan129.yaml >/dev/null
   sudo chmod 600 /etc/netplan/99-vlan129.yaml
-  sudo netplan generate || { sudo rm -rf /etc/netplan; sudo cp -a "$BK" /etc/netplan; die '설정 오류가 있어 백업으로 되돌렸습니다. (변경 없음)'; }
-  sudo netplan apply || die "netplan apply에 실패했습니다 — 백업: $BK"
+  sudo netplan generate || die '설정 오류 — 백업으로 되돌립니다. (변경 없음)'
+  sudo netplan apply || die "netplan apply에 실패했습니다 — 백업으로 되돌립니다: $BK"
+  trap - EXIT
 else                                                                                       # netplan 없는 배포판
   sudo ip link add link "$IFACE" name "$VIF" type vlan id 129 2>/dev/null || true
   sudo ip addr replace 10.0.128.10/24 dev "$VIF"; sudo ip link set "$IFACE" up; sudo ip link set "$VIF" up
