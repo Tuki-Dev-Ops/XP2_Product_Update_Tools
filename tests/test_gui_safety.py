@@ -64,7 +64,8 @@ assert job.cur.meta.get_text().startswith("단계 90% · 남음 ~00:0"), job.cur
 print("stage progress OK")
 
 # Terminal 한 줄: 이름 · READY/PARTIAL/FAIL/NO FILE · 이유 → 할 일
-assert g.status_text("AD", "bad", "Failed", "유선 랜 없음 → OBD 케이블") == ("AD Update", "FAIL", "유선 랜 없음 → OBD 케이블")
+assert g.badge_word("Failed") == "연결 필요" and g.badge_word("Main Ready · Sub Failed") == "Main만" and g.badge_word("SSH Ready") == "SSH Ready"
+assert g.status_text("AD", "bad", "Failed", "유선 랜 없음 → OBD 케이블") == ("AD Update", "OFFLINE", "유선 랜 없음 → OBD 케이블")
 assert g.status_text("NET", "ok", "Vehicle", "") == ("Version Check · Ping", "READY", "Vehicle")
 assert g.status_text("CWC", "warn", "SSH Ready", "x")[1] == "PARTIAL" and g.status_text("PCAT", "off", "No Image", "x")[1] == "NO FILE"
 fake = types.SimpleNamespace()
@@ -77,7 +78,7 @@ lan = "유선 랜 없음 → OBD 케이블 · USB 랜 어댑터 연결"
 ok = {"AD": ("ok", "Ready", "10.0.11.0 · 10.0.12.0 응답"), "SDV": ("ok", "Ready", "10.0.11.0 응답"),
       "IVI": ("bad", "Failed", "USB 에 IVI 없음 → IVI USB 케이블 연결")}
 g.App.log_status(fake, ok)                                     # 첫 점검: 막힌 것만
-assert len(text()) == 1 and "IVI Update" in text()[0] and "FAIL" in text()[0], text()
+assert len(text()) == 1 and "IVI Update" in text()[0] and "OFFLINE" in text()[0], text()
 down = dict(ok, AD=("bad", "Failed", lan), SDV=("bad", "Failed", lan))
 g.App.log_status(fake, down)                                   # 한 번 흔들림은 무시
 g.App.log_status(fake, ok)

@@ -43,7 +43,7 @@ VER_FILE = os.path.join(os.path.dirname(LOG_DIR), "installed.json")  # 장비별
 # 장비: (키, 명령, 실행 버튼 문구)
 # MCU 는 T32 대상별 한 줄: (키, 화면 이름, xp2console mcu 인자). CWC MCU 는 AP 의 CWC 와 다른 장비 — 키를 따로 둔다
 MCU_TARGETS = [("XVC", "XVC", "XVC:ivt"), ("MCU CWC", "CWC MCU", "CWC:cwc")]  # GCS RH · RR · LH 업데이트는 뺐다 (대시보드 버전 표시는 그대로)
-DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash")]  # MCU(XVC · CWC MCU) 업데이트는 화면에서 숨김 — 되살리려면 + [(k, f"mcu {a}", "run") for k, _, a in MCU_TARGETS]
+DEVICES = [("AD", "ad", "업데이트"), ("IVI", "ivi", "업데이트"), ("CWC", "cwc", "업데이트")]  # MCU(XVC · CWC MCU) 업데이트는 화면에서 숨김 — 되살리려면 + [(k, f"mcu {a}", "run") for k, _, a in MCU_TARGETS]
 DEVICE_KEYS = {"AD", "IVI", "CWC", "MCU"}  # status-kv 키
 DEVICE_NAMES = {k: n for k, n, _ in MCU_TARGETS}
 STATUS_OF = {k: "MCU" for k, _, _ in MCU_TARGETS}  # 연결 상태 · 버전 폴더는 MCU 하나를 같이 쓴다
@@ -117,7 +117,7 @@ button:focus { outline-color: @green; outline-style: solid; outline-width: 1px; 
 .dot { min-width: 6px; min-height: 6px; background: @faint; }
 .dot.ok { background: @green; } .dot.bad { background: @red; } .dot.warn { background: @amber; }
 .st { font-size: 11px; color: @mutedfg; }
-.st.ok { color: @green; } .st.bad { color: @red; } .st.warn { color: @amber; }
+.st.ok { color: @green; } .st.bad { color: @mutedfg; } .st.warn { color: @amber; }  /* 연결 안 됨은 경고가 아니다 — 빨간 점만 */
 
 notebook > stack > * { background: transparent; }
 notebook, notebook:focus, notebook > stack, notebook > header { outline: none; border: none; }
@@ -222,7 +222,7 @@ CSS += """
 .act { border-radius: 8px; }
 .pill { background: @fg; color: #000000; border: none; border-radius: 999px; font-weight: 600; min-width: 72px; }
 .pill:hover { background: #FFFFFF; color: #000000; box-shadow: 0 0 0 4px alpha(white, 0.12); }
-.pill.blocked { background: transparent; color: @mutedfg; border: 1px dashed @border; }
+.pill.blocked { background: transparent; color: @mutedfg; border: 1px solid alpha(white, 0.10); }
 .badge { color: @mutedfg; font-weight: 500; font-size: 12px; }
 .badge.ok { color: #FFFFFF; } .badge.warn { color: @amber; } .badge.bad { color: @red; }
 .liverow { border-left: none; border-radius: 10px; padding-left: 10px; padding-right: 10px; }
@@ -1187,7 +1187,7 @@ class App(Gtk.Window):
         self.ver = label("", "brandver")
         brand.pack_start(self.ver, False, False, 6)
         self.hb.pack_start(brand)
-        rescan = css(Gtk.Button(label="rescan", image=icon("refresh-cw", T["fg2"], 14), always_show_image=True), "act")
+        rescan = css(Gtk.Button(label="Rescan", image=icon("refresh-cw", T["fg2"], 14), always_show_image=True), "act")
         rescan.set_valign(Gtk.Align.CENTER)
         rescan.connect("clicked", self.rescan)
         self.hb.pack_end(rescan)
@@ -1212,7 +1212,7 @@ class App(Gtk.Window):
         overlay.add_overlay(self.build_dock())
         root.pack_start(self.build_sidebar(), False, False, 0)
         self.nb = css(Gtk.Notebook(scrollable=True), "mainnb")  # 배경 심볼은 이 영역에만 (Terminal 제외)
-        self.nb.append_page(self.build_home(), Gtk.Label(label="home"))
+        self.nb.append_page(self.build_home(), Gtk.Label(label="Home"))
         self.nb.connect("switch-page", lambda _nb, page, _n: (fade_in(page), GLib.idle_add(lambda: self.update_dock() and False)))
         root.pack_start(self.nb, True, True, 0)
 
@@ -1399,6 +1399,8 @@ class App(Gtk.Window):
         for name, ver, src in self.car_rows or [(n, None, "") for n in DASH_ECUS]:
             tgt = self.target_versions.get(DASH_DEV.get(name))
             word, state = dash_state(ver, tgt or short_ver(major), bool(self.car_rows))
+            if not self.car_rows:
+                word = ""  # '차량 연결 안 됨' 은 제목 옆에 한 번만 — 줄마다 되풀이하지 않는다
             if not tgt and ver and state:
                 word = "기준과 같음" if state == "ok" else "기준과 다름"  # 타겟 없는 ECU(GCS 등) — Version Check 처럼 기준 릴리스와 비교
             cur = label(ver, "carver", selectable=True) if ver else label(src or ("읽는 중" if self.car_busy else "—"), "why")
@@ -1427,7 +1429,7 @@ class App(Gtk.Window):
             status = css(Gtk.Label(label="대기", xalign=0), "state", "info")
             gauge = Gauge("thin", "run")
             gauge.set_size_request(120, -1)
-            pct = label("—", "livepct", xalign=1)
+            pct = label("", "livepct", xalign=1)
             pct.set_width_chars(6)
             bar = Gtk.Box(spacing=10)
             bar.pack_start(gauge, True, True, 0)
@@ -1436,9 +1438,9 @@ class App(Gtk.Window):
             progress = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_end=20, valign=Gtk.Align.CENTER)
             progress.pack_start(bar, False, False, 0)
             progress.pack_start(etal, False, False, 0)
-            current = label("—", "hint")
+            current = label("", "hint")
             current.set_ellipsize(Pango.EllipsizeMode.END)
-            command = label("—", "livecommand")
+            command = label("", "livecommand")
             command.set_margin_start(16)
             command.set_ellipsize(Pango.EllipsizeMode.END)
             prev = label("—", "hint")
@@ -1620,7 +1622,10 @@ class App(Gtk.Window):
         """Terminal 에 상태 변화만 — 두 번 연속 같은 상태일 때만 (핑 한 번 흔들림 무시),
         같은 이유는 한 줄로 묶음 (랜 없음이면 장비마다 쓰지 않고 한 번), 첫 점검은 막힌 것만."""
         groups = {}
+        shown = {STATUS_OF.get(k, k) for k, _, _ in DEVICES}
         for key, (state, val, why) in seen.items():
+            if key in DEVICE_KEYS and key not in shown:
+                continue  # 화면에서 숨긴 장비(MCU)는 Terminal 에도 쓰지 않는다
             name, word, msg = status_text(key, state, val, why)
             if state == "ok":
                 msg = "연결됨"  # 정상은 이유가 제각각이라 묶이게 한 단어로
@@ -1635,7 +1640,7 @@ class App(Gtk.Window):
             self.log_last[key] = (word, msg)
             groups.setdefault((state, word, msg), []).append(name)
         for (state, word, msg), names in groups.items():
-            self.term_log(state, " · ".join(names), word, msg)
+            self.term_log({"bad": "warn", "off": "dim"}.get(state, state), " · ".join(names), word, msg)  # 연결 안 됨 · 파일 없음은 실패(빨강)가 아니다
 
     # ── 아래 Terminal 탭: 연결 상태 변화 · 작업 결과를 터미널처럼 한 줄씩
     def build_terminal(self):
@@ -1654,7 +1659,7 @@ class App(Gtk.Window):
         buf = self.term_buf
         end = buf.get_end_iter()
         buf.insert_with_tags_by_name(end, time.strftime("[%H:%M:%S] "), "dim")
-        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{name:<26}{word:<9}", state if state in ("ok", "warn", "bad", "off") else "info")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), f"{name:<25} {word:<9}", state if state in ("ok", "warn", "bad", "off", "dim") else "info")
         buf.insert_with_tags_by_name(buf.get_end_iter(), f"{msg}\n", "info")
         while buf.get_line_count() > 500:  # 오래된 줄은 버린다
             buf.delete(buf.get_start_iter(), buf.get_iter_at_line(1))
@@ -1723,7 +1728,7 @@ class App(Gtk.Window):
         self.rescan_btn = button or getattr(self, "rescan_btn", None)
         if self.rescan_btn:
             self.rescan_btn.set_sensitive(False)
-            self.rescan_btn.set_label("scanning…")
+            self.rescan_btn.set_label("Scanning…")
         self.term_log("info", "Scan", "RESCAN", "PC 전체에서 업데이트 파일 다시 찾는 중")
 
         def work():
@@ -1737,7 +1742,7 @@ class App(Gtk.Window):
         self.rescanning = False
         if getattr(self, "rescan_btn", None):
             self.rescan_btn.set_sensitive(True)
-            self.rescan_btn.set_label("rescan")
+            self.rescan_btn.set_label("Rescan")
         self.version_options.clear()
         self.refresh_status(force=True)
         if self.dev_state.get("NET", ("",))[0] == "ok":
@@ -1847,7 +1852,7 @@ class App(Gtk.Window):
             for dot, st, hint in self.devviews.get(key, []):
                 restyle(dot, state, STATES)
                 restyle(st, state, STATES)
-                st.set_text(val.upper())
+                st.set_text(badge_word(val))
                 if isinstance(hint, Gtk.Label):
                     hint.set_text(why)
                 else:
@@ -2045,9 +2050,19 @@ STATUS_NAMES = {"AD": "AD Update", "IVI": "IVI Update", "CWC": "CWC Update", "MC
                 "NET": "Version Check · Ping", "SDV": "Console", "NAV": "Navigation", "PCAT": "IVI Restore"}
 
 
+BADGE = {"Ready": "준비됨", "Failed": "연결 필요", "No Tool": "파일 없음", "No Image": "파일 없음"}
+
+
+def badge_word(val):
+    """사이드바 배지: CLI 의 Ready · Failed … → 짧은 한국어 ('Main Ready · Sub Failed' → 'Main만')"""
+    if m := re.fullmatch(r"(\w+) Ready · \w+ Failed", val):
+        return f"{m[1]}만"
+    return BADGE.get(val, val)
+
+
 def status_text(key, state, val, why):
     """Terminal 한 줄: (이름, READY · PARTIAL · FAIL · NO FILE, 이유)"""
-    word = {"ok": "READY", "warn": "PARTIAL", "off": "NO FILE"}.get(state, "FAIL")
+    word = {"ok": "READY", "warn": "PARTIAL", "off": "NO FILE"}.get(state, "OFFLINE")
     return STATUS_NAMES.get(key, key), word, why or val
 
 
@@ -2059,7 +2074,7 @@ ANIM = """
 .row, .trow, .step, .dockrow, .section, .thead, .h1, .jobhead, .inbar, tooltip { animation: appear 320ms ease-out; }
 .doneart { animation: rise 700ms ease-out; }
 .introsub { animation: appear 900ms ease-out; }
-.dot.bad, .st.bad { animation: breathe 1100ms ease-in-out 3 alternate; }
+.dot.bad { animation: breathe 1100ms ease-in-out 3 alternate; }
 .state.ok, .state.fail, .tag.ok, .tag.fail, .st.ok, .dot.ok, .pct, .targetver { animation: appear 400ms ease-out; }
 """
 
