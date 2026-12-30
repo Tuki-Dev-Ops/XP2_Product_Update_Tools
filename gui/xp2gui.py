@@ -43,7 +43,7 @@ VER_FILE = os.path.join(os.path.dirname(LOG_DIR), "installed.json")  # 장비별
 # 장비: (키, 명령, 실행 버튼 문구)
 # MCU 는 T32 대상별 한 줄: (키, 화면 이름, xp2console mcu 인자). CWC MCU 는 AP 의 CWC 와 다른 장비 — 키를 따로 둔다
 MCU_TARGETS = [("XVC", "XVC", "XVC:ivt"), ("MCU CWC", "CWC MCU", "CWC:cwc")]  # GCS RH · RR · LH 업데이트는 뺐다 (대시보드 버전 표시는 그대로)
-DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash")] + [(k, f"mcu {a}", "run") for k, _, a in MCU_TARGETS]
+DEVICES = [("AD", "ad", "flash"), ("IVI", "ivi", "flash"), ("CWC", "cwc", "flash")]  # MCU(XVC · CWC MCU) 업데이트는 화면에서 숨김 — 되살리려면 + [(k, f"mcu {a}", "run") for k, _, a in MCU_TARGETS]
 DEVICE_KEYS = {"AD", "IVI", "CWC", "MCU"}  # status-kv 키
 DEVICE_NAMES = {k: n for k, n, _ in MCU_TARGETS}
 STATUS_OF = {k: "MCU" for k, _, _ in MCU_TARGETS}  # 연결 상태 · 버전 폴더는 MCU 하나를 같이 쓴다
@@ -73,10 +73,8 @@ T = {
 CSS = """
 * { font-family: "Ubuntu Sans", "Noto Sans CJK KR", sans-serif; border-radius: 0; }
 .splash { background: #000000; }
-.hometabs button { background: transparent; background-image: none; border: none; border-bottom: 2px solid transparent;
-                   box-shadow: none; color: @mutedfg; padding: 6px 16px; }
+.hometabs button { background: transparent; background-image: none; box-shadow: none; }
 .hometabs button:hover { color: @fg; }
-.hometabs button:checked { color: @fg; border-bottom-color: @fg; }
 .ddbtn { background: @raised; background-image: none; color: @fg; border: 1px solid alpha(white, 0.06); box-shadow: none;
          border-radius: 8px; padding: 2px 10px; min-height: 26px; font-size: 12px; font-weight: 600; }
 .ddbtn:hover { background: #3A3A3C; border-color: alpha(white, 0.14); }
@@ -332,9 +330,10 @@ def display_version(version):
 def installed_versions(path=None):
     try:
         with open(path or VER_FILE) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}  # 깨진 파일(목록 등)이면 새로
 
 
 def save_installed(device, version, path=None):
@@ -346,6 +345,20 @@ def save_installed(device, version, path=None):
     with open(path + ".tmp", "w") as f:
         json.dump(data, f)
     os.replace(path + ".tmp", path)
+
+
+HISTORY_FILE = os.path.join(os.path.dirname(LOG_DIR), "history.tsv")  # 업데이트 결과 한 줄씩: 시각 · 장비 · 버전 · 결과 · 걸린 초 · 이유
+
+
+def save_history(device, version, result, seconds, why="", path=None):
+    path = path or HISTORY_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write("\t".join([time.strftime("%Y-%m-%d %H:%M:%S"), device, version or "", result, str(int(seconds)),
+                               re.sub(r"\s+", " ", why or "")]) + "\n")
+    except OSError as error:
+        GLib.warning(f"history.tsv: {error}")
 
 
 def device_name(device):
@@ -875,13 +888,7 @@ class Job(Gtk.Box):
                 self.console_out(lines)
             self.recent = (self.recent + [clean(l) for l in lines])[-40:]
             if lines and self.waiting:
-                self.hide_inbar()
-                self.count(self.waiting.state, -1)
-                self.waiting.set("ok")
-                self.count("ok")
-                self.waiting = None
-                self.plan.release(time.time())
-                self.set_chip("run")
+                self.end_wait()
             for line in lines:
                 self.handle(line)
             p = clean(self.feed.partial())
@@ -997,6 +1004,16 @@ class Job(Gtk.Box):
         if not opened:
             self.app.alert("로그를 열 수 없습니다", self.log)
 
+    def end_wait(self):
+        """입력 대기 단계를 끝냄 — 답한 뒤 줄바꿈 없이 다음 프롬프트만 와도 다시 감지되게"""
+        self.hide_inbar()
+        self.count(self.waiting.state, -1)
+        self.waiting.set("ok")
+        self.count("ok")
+        self.waiting = None
+        self.plan.release(time.time())
+        self.set_chip("run")
+
     def send(self, key, display=None):
         if not self.running or not self.inbar.get_visible():
             return
@@ -1015,6 +1032,9 @@ class Job(Gtk.Box):
             return
         self.last_input = shown
         self.answered = self.asked
+        if self.waiting:
+            self.end_wait()
+            self.last_data = time.time()
         self.add_step(shown, "info", unit=False)
         self.now.set_text(shown)
         self.app.sync_job(self)
@@ -1095,7 +1115,10 @@ class Job(Gtk.Box):
             self.plan.commit(time.time())  # 성공한 실행만 다음 예상 시간에 반영
             if self.target_version:
                 self.prev_version = installed_versions().get(self.name)  # 이번 작업의 PREV 는 그대로 보이게
-                save_installed(self.name, self.target_version)
+                try:
+                    save_installed(self.name, self.target_version)
+                except OSError as error:  # 기록 실패로 성공한 업데이트를 실패처럼 보이게 하지 않는다
+                    GLib.warning(f"installed.json: {error}")
             self.left = 0
             self.finish_cur("ok")
             self.add_step("done", "ok", unit=False)
@@ -1114,6 +1137,9 @@ class Job(Gtk.Box):
             self.gauge.set_target(f)
             self.pct.set_text(f"{int(f * 100)}%")
             self.pct.get_style_context().add_class("fail")
+        if self.update and self.name in self.app.target_versions:  # 장비 업데이트만 (Ping · Version Check 같은 도구는 빼고)
+            save_history(self.name, self.target_version, "완료" if rc == 0 else "중단" if rc == 130 else "실패",
+                         self.ended - self.start, "" if rc in (0, 130) else self.last_fail or f"종료 코드 {rc}")
         if rc == 0:
             self.app.term_log("ok", self.display_name, "DONE", done_text(self.display_name, self.target_version, self.update, self.ended - self.start))
             if self.update:
@@ -1357,8 +1383,8 @@ class App(Gtk.Window):
         page.pack_start(top, False, False, 0)
         card = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "card")
         page.pack_start(card, False, False, 0)
-        card.pack_start(css(cols((150, label("ECU"), False), (0, label("SW VERSION"), True),
-                                 (160, label("TARGET"), False), (170, label("STATUS"), False)), "thead"), False, False, 0)
+        card.pack_start(css(cols((150, label("ECU"), False), (0, label("차량 버전"), True),
+                                 (160, label("목표 버전"), False), (170, label("상태"), False)), "thead"), False, False, 0)
         self.dash_rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         card.pack_start(self.dash_rows, False, False, 0)
         self.render_dash()
@@ -1388,10 +1414,10 @@ class App(Gtk.Window):
         page.pack_start(label("Live Updates", "h2"), False, False, 0)
         card = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "card")
         page.pack_start(card, False, False, 0)
-        card.pack_start(css(cols((90, label("DEVICE"), False), (130, label("STATE"), False),
-                                 (110, label("PREV VER"), False), (150, label("TARGET VER"), False),
-                                 (270, label("PROGRESS"), False), (0, label("CURRENT STEP"), True),
-                                 (220, label("LAST COMMAND / INPUT"), False), (90, label(""), False)), "thead"), False, False, 0)
+        card.pack_start(css(cols((90, label("장비"), False), (130, label("상태"), False),
+                                 (110, label("이전 버전"), False), (150, label("목표 버전"), False),
+                                 (270, label("진행"), False), (0, label("현재 단계"), True),
+                                 (220, label("마지막 입력"), False), (90, label(""), False)), "thead"), False, False, 0)
         for key, cmd, go_text in DEVICES:
             versions = self.get_versions(key)
             self.target_versions.setdefault(key, versions[-1] if versions else None)

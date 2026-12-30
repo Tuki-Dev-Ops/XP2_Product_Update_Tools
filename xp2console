@@ -146,6 +146,7 @@ organize(){
    continue
   fi
   [[ $dev == @(AD|CWC|IVI|MCU) && -n $ver && $path != "$PKG_DIR/$dev/$ver" && $path != "$PKG_DIR/$dev/$ver"/* ]] || continue   # 이미 제자리
+  [[ $dev == MCU ]] && continue   # MCU 이미지는 당분간 옮기지 않는다 (MCU 업데이트를 화면에서 숨김) — 되살리려면 이 줄 삭제
   if [[ $dev == MCU ]]; then   # 이미지 파일만 버전 폴더로 (다운로드 폴더 같은 데 섞여 있어도 다른 파일은 그대로)
    for f in "$path"/*IVT_*_Blob.bin "$path"/GCS_*_slotA.elf "$path"/mcu-cwc-*; do
     [[ -f $f && ! -e $PKG_DIR/MCU/$ver/${f##*/} ]] && move MCU "$ver" "$f" "$PKG_DIR/MCU/$ver/${f##*/}"; done

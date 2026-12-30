@@ -143,7 +143,7 @@ install -m755 /dev/null "$W/ivi/image/ff_all.sh"; printf 'Android ID: 26X_AB.v2.
 cg=$(XP2_ROOTS=$W "$X" catalog)
 grep -qP '^MCU\t1.4.0-rc2\t' <<<"$cg" && grep -qP '^IVI\t2.1.0\t' <<<"$cg" || { echo "FAIL catalog: 파일 안 버전"; echo "$cg"; exit 1; }
 HOME=$T/h2 XP2_ROOTS="$W $T/pk5" XP2_PKG_DIR=$T/pk5 "$X" organize >/dev/null
-[[ -f $T/pk5/MCU/1.4.0-rc2/GrayVIP_IVT_XVC_N01_Blob.bin && -f "$W/새 폴더 2026.12.01/메모.txt" && ! -e $T/pk5/MCU/1.4.0-rc2/메모.txt ]] || { echo "FAIL organize: MCU 이미지만"; find "$T/pk5" "$W"; exit 1; }
+[[ -f "$W/새 폴더 2026.12.01/GrayVIP_IVT_XVC_N01_Blob.bin" && ! -e $T/pk5/MCU/1.4.0-rc2/GrayVIP_IVT_XVC_N01_Blob.bin ]] || { echo "FAIL organize: MCU 이미지는 옮기지 않음"; find "$T/pk5" "$W"; exit 1; }
 # T32: 설치 위치 · 스크립트 폴더가 PC 마다 달라도 (실행 파일 t32marm · XP2_cmm 폴더로)
 V=$T/t32any; mkdir -p "$V/툴/Lauterbach 2024/bin/pc_linux64" "$V/받은 파일/XP2_cmm/Gcs"
 install -m755 /dev/null "$V/툴/Lauterbach 2024/bin/pc_linux64/t32marm"; : >"$V/받은 파일/XP2_cmm/Gcs/s32k3.cmm"

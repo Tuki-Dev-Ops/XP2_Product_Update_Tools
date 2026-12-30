@@ -102,6 +102,14 @@ with tempfile.TemporaryDirectory() as d:
     g.save_installed("AD", "1.2.0", vf)
     g.save_installed("IVI", "3.0", vf)
     assert g.installed_versions(vf) == {"AD": "1.2.0", "IVI": "3.0"}
+    with open(vf + ".bad", "w") as f:
+        f.write("[1, 2]")
+    assert g.installed_versions(vf + ".bad") == {}  # 깨진 기록 파일 → 빈 기록 (종료 때 오류 없이)
+    hf = os.path.join(d, "h", "history.tsv")
+    g.save_history("AD", "1.2.0", "완료", 61.7, path=hf)
+    g.save_history("IVI", None, "실패", 3, "fastboot\nboot_a", path=hf)
+    rows = [l.rstrip("\n").split("\t") for l in open(hf)]
+    assert [r[1:] for r in rows] == [["AD", "1.2.0", "완료", "61", ""], ["IVI", "", "실패", "3", "fastboot boot_a"]], rows
     old = g.VER_FILE
     g.VER_FILE = vf
     try:
